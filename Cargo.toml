@@ -1,0 +1,20 @@
+[package]
+name = "openwrt-signer"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side hardware signing daemon and client for OpenWrt Buildbot (APK + GPG)"
+license = "GPL-2.0-only"
+repository = "https://github.com/ynezz/openwrt-signer"
+homepage = "https://github.com/ynezz/openwrt-signer"
+
+[dependencies]
+libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+sha2 = "0.10"
+zeroize = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
