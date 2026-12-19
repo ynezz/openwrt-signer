@@ -63,7 +63,7 @@ pub fn apk_key_id_from_pubkey_pem(pem: &str) -> Result<([u8; 16], VerifyingKey),
 }
 
 pub fn apk_key_id_from_verifying_key(vk: &VerifyingKey) -> Result<[u8; 16], CryptoError> {
-    let pt = vk.to_encoded_point(false);
+    let pt = vk.to_sec1_point(false);
     let raw = pt.as_bytes();
     if raw.len() != 65 || raw[0] != 0x04 {
         return Err(CryptoError::InvalidPem(

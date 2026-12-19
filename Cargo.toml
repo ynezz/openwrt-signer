@@ -12,8 +12,8 @@ homepage = "https://github.com/ynezz/openwrt-signer"
 
 [dependencies]
 libc = "0.2"
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
-sha2 = "0.10"
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+sha2 = "0.11"
 zeroize = "1"
 
 [dev-dependencies]
