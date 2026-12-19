@@ -57,6 +57,27 @@ aliases = 0x1D53D1877742E911,E2D317B7649F3433A7AEB3E16F7EF4547F3C46E9
 GPG `aliases` (and wire `gpg_detach_sign` `key_id` values) must be 1–128
 characters from `[0-9A-Za-z_.!-]`.
 
+Each `[apk_key ...]` and `[gpg_key ...]` section also accepts an optional
+`allowed_uids` list (must be a subset of `[daemon].allowed_uids`) to
+restrict individual keys to specific client UIDs.
+
+### Socket Path and Permissions
+
+The daemon defaults to `/run/locksmith/signer/signer.sock` on the host,
+while client entrypoints (`status`, `sign-apk`, `sign-gpg`, and
+`openwrt-apk-signer`) default to `/run/signer/signer.sock` because
+buildmaster containers bind-mount `/run/locksmith/signer:/run/signer:ro`
+(override with `OPENWRT_SIGNER_SOCK`, or `--socket` on `status`,
+`sign-apk`, and `sign-gpg`).
+
+The daemon sets `umask(0o177)` and forces mode `0600` on the socket so it
+is never world-accessible on creation. In production, `systemd-tmpfiles`
+grants directory traversal (`u:<container_uid>:--x`) on
+`/run/locksmith/signer` and the systemd unit grants socket access via
+`ExecStartPost=/usr/bin/setfacl -m u:<container_uid>:rw`, with
+`SO_PEERCRED` enforcing per-operation and per-key UID authorization inside
+the daemon.
+
 ## Building and Testing
 
 ```bash
@@ -84,9 +105,12 @@ cargo +nightly fuzz run fuzz_config
 
 ## Releases
 
-Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which verifies tests
-and publishes statically linked `x86_64-unknown-linux-musl` and
-`aarch64-unknown-linux-musl` binaries, tarballs, and `SHA256SUMS`.
+Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which reuses
+`.github/workflows/ci.yml` (formatting, Clippy, MSRV 1.88, fuzz target
+compile check, tests, and `cargo audit`), builds statically linked
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries and
+tarballs, generates `SHA256SUMS` and GitHub build provenance attestations,
+and publishes the GitHub Release.
 
 ## License
 

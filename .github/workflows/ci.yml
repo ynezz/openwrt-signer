@@ -5,6 +5,12 @@ on:
     branches:
       - main
   pull_request:
+  workflow_call:
+    inputs:
+      run_build:
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -14,33 +20,60 @@ env:
 
 jobs:
   lint-and-test:
-    name: Format, clippy, and tests
+    name: Format, clippy, fuzz check, and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Check fuzz targets compile
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
+
       - name: Run unit and integration tests
         run: cargo test --locked
+
+  msrv:
+    name: MSRV check (Rust 1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88.0"
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv-1.88.0
+
+      - name: Check crate and fuzz targets on MSRV
+        run: |
+          cargo check --locked --all-targets
+          cargo check --locked --manifest-path fuzz/Cargo.toml
 
   security-audit:
     name: RustSec dependency audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install cargo-audit
         uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
@@ -50,6 +83,7 @@ jobs:
 
   build-static-musl:
     name: Static musl build (${{ matrix.target }})
+    if: ${{ toJSON(inputs.run_build) != 'false' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -60,7 +94,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install musl-tools
         run: |
@@ -68,12 +102,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: musl-${{ matrix.target }}
 
