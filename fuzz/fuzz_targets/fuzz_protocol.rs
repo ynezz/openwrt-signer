@@ -1,19 +1,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use openwrt_signer::crypto::{decode_apk_key_id, validate_apk_payload, ADB_SCHEMA_INDEX};
-use openwrt_signer::protocol::{parse_headers, validate_request_headers};
+use openwrt_signer::crypto::{validate_apk_payload, ADB_SCHEMA_INDEX};
+use openwrt_signer::protocol::{parse_headers, validate_request_headers, ParsedRequest};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(headers) = parse_headers(data) {
-        if let Ok(op) = validate_request_headers(&headers) {
-            if op == "apk_sign" {
-                if let Some(kid_str) = headers.get("key_id") {
-                    if let Ok(kid) = decode_apk_key_id(kid_str) {
-                        let _ = validate_apk_payload(data, &kid, &[ADB_SCHEMA_INDEX]);
-                    }
-                }
-            }
+        if let Ok(ParsedRequest::ApkSign { key_id, .. }) = validate_request_headers(&headers) {
+            let _ = validate_apk_payload(data, &key_id, &[ADB_SCHEMA_INDEX]);
         }
     }
     // Also fuzz validate_apk_payload directly on raw inputs

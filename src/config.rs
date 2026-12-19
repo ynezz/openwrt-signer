@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use zeroize::Zeroizing;
 
 #[derive(Debug)]
@@ -75,6 +76,33 @@ pub struct DaemonConfig {
     pub gpg_keys: Vec<GpgKeyConfig>,
 }
 
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        let euid = unsafe { libc::geteuid() };
+        let mut status_uids = vec![euid];
+        if euid != 0 {
+            status_uids.push(0);
+        }
+        Self {
+            socket_path: PathBuf::from("/run/locksmith/signer/signer.sock"),
+            allowed_uids: vec![euid],
+            status_uids,
+            gpg_agent_socket: PathBuf::from("/home/locksmith/.gnupg/S.gpg-agent"),
+            gnupghome: PathBuf::from("/home/locksmith/.gnupg"),
+            gpg_bin: PathBuf::from("/usr/bin/gpg"),
+            expected_card_serial: None,
+            max_connections: 16,
+            max_total_payload_bytes: 64 * 1024 * 1024,
+            max_gpg_payload_bytes: 16 * 1024 * 1024,
+            request_timeout_secs: 30,
+            queue_timeout_secs: 15,
+            backend_timeout_secs: 10,
+            apk_keys: Vec::new(),
+            gpg_keys: Vec::new(),
+        }
+    }
+}
+
 impl DaemonConfig {
     pub fn uses_hardware(&self) -> bool {
         let hw_apk = self
@@ -96,266 +124,21 @@ impl DaemonConfig {
             .get("daemon")
             .ok_or_else(|| ConfigError("missing [daemon] section".into()))?;
 
-        let socket_path = PathBuf::from(
-            daemon
-                .get("socket_path")
-                .map(String::as_str)
-                .unwrap_or("/run/locksmith/signer/signer.sock"),
-        );
-        let current_uid = unsafe { libc::geteuid() };
-        let allowed_uids = match daemon.get("allowed_uids") {
-            Some(v) => parse_uid_list(v)?,
-            None => vec![current_uid],
-        };
-        let status_uids = match daemon.get("status_uids") {
-            Some(v) => parse_uid_list(v)?,
-            None => {
-                let mut u = allowed_uids.clone();
-                if !u.contains(&current_uid) {
-                    u.push(current_uid);
-                }
-                if !u.contains(&0) {
-                    u.push(0);
-                }
-                u
-            }
-        };
-
-        let gnupghome = PathBuf::from(
-            daemon
-                .get("gnupghome")
-                .map(String::as_str)
-                .unwrap_or("/home/locksmith/.gnupg"),
-        );
-        let gpg_agent_socket = match daemon.get("gpg_agent_socket") {
-            Some(v) => PathBuf::from(v),
-            None => gnupghome.join("S.gpg-agent"),
-        };
-        if !gpg_agent_socket.is_absolute() {
-            return Err(ConfigError(format!(
-                "gpg_agent_socket '{}' must be an absolute path",
-                gpg_agent_socket.display()
-            )));
-        }
-        let gpg_bin = PathBuf::from(
-            daemon
-                .get("gpg_bin")
-                .map(String::as_str)
-                .unwrap_or("/usr/bin/gpg"),
-        );
-        if !gpg_bin.is_absolute() {
-            return Err(ConfigError(format!(
-                "gpg_bin '{}' must be an absolute path",
-                gpg_bin.display()
-            )));
-        }
-
-        let expected_card_serial = match daemon.get("expected_card_serial") {
-            Some(s) if !s.is_empty() => {
-                let norm = s.trim().to_ascii_uppercase();
-                if !norm.bytes().all(|b| b.is_ascii_hexdigit()) || norm.len() < 16 {
-                    return Err(ConfigError(format!("invalid expected_card_serial '{s}'")));
-                }
-                Some(norm)
-            }
-            _ => None,
-        };
-
-        let max_connections = parse_usize(daemon, "max_connections", 16, 1, 256)?;
-        let max_total_payload_bytes = parse_usize(
-            daemon,
-            "max_total_payload_bytes",
-            64 * 1024 * 1024,
-            1024,
-            512 * 1024 * 1024,
-        )?;
-        let max_gpg_payload_bytes = parse_usize(
-            daemon,
-            "max_gpg_payload_bytes",
-            16 * 1024 * 1024,
-            1024,
-            32 * 1024 * 1024,
-        )?;
-        let request_timeout_secs = parse_u64(daemon, "request_timeout_secs", 30, 1, 300)?;
-        let queue_timeout_secs = parse_u64(daemon, "queue_timeout_secs", 15, 1, 300)?;
-        let backend_timeout_secs = parse_u64(daemon, "backend_timeout_secs", 10, 1, 300)?;
-
-        let mut apk_keys: Vec<ApkKeyConfig> = Vec::new();
-        let mut gpg_keys: Vec<GpgKeyConfig> = Vec::new();
-
+        let mut cfg = parse_daemon_section(daemon)?;
         for (sec_name, opts) in &sections {
             if let Some(name) = sec_name.strip_prefix("apk_key ") {
-                let name = name.trim();
-                if name.is_empty() {
-                    return Err(ConfigError("empty [apk_key] name".into()));
-                }
-                let backend_str = opts
-                    .get("backend")
-                    .ok_or_else(|| ConfigError(format!("[{sec_name}] missing backend")))?;
-                let allowed_schemas = match opts.get("allowed_schemas") {
-                    Some(v) => v
-                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| parse_schema(s).map_err(|e| ConfigError(e.to_string())))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    None => vec![ADB_SCHEMA_INDEX],
-                };
-                if allowed_schemas.is_empty() {
+                let key = parse_apk_key_section(name, sec_name, opts, &cfg.allowed_uids, base_dir)?;
+                if cfg.apk_keys.iter().any(|k| k.key_id == key.key_id) {
                     return Err(ConfigError(format!(
-                        "[{sec_name}] allowed_schemas cannot be empty"
+                        "duplicate apk_key id '{}'",
+                        key.key_id_hex
                     )));
                 }
-
-                let key_allowed_uids = parse_key_allowed_uids(opts, &allowed_uids, sec_name)?;
-
-                let (key_id, verifying_key, backend) = match backend_str.as_str() {
-                    "gpg-agent-p256" => {
-                        let keygrip = opts
-                            .get("keygrip")
-                            .ok_or_else(|| ConfigError(format!("[{sec_name}] missing keygrip")))?
-                            .trim()
-                            .to_ascii_uppercase();
-                        if keygrip.len() != 40 || !keygrip.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(ConfigError(format!(
-                                "[{sec_name}] keygrip must be 40 hex chars"
-                            )));
-                        }
-                        let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
-                        let (id, vk) = apk_key_id_from_pubkey_pem(&pub_pem)
-                            .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
-                        (id, vk, ApkKeyBackendConfig::GpgAgentP256 { keygrip })
-                    }
-                    "local-pem-p256" => {
-                        if opts.contains_key("private_key_pem") {
-                            return Err(ConfigError(format!(
-                                "[{sec_name}] inline private_key_pem is not supported; use private_key_path with mode 0600"
-                            )));
-                        }
-                        let priv_path_raw = opts.get("private_key_path").ok_or_else(|| {
-                            ConfigError(format!("[{sec_name}] missing private_key_path"))
-                        })?;
-                        let priv_path = resolve_path(priv_path_raw, base_dir);
-                        let priv_pem = read_checked_file(
-                            &priv_path,
-                            0o077,
-                            &format!("[{sec_name}] private_key_path"),
-                        )?;
-                        let (sk, vk, id) = parse_p256_private_key_pem(&priv_pem)
-                            .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
-                        if opts.contains_key("pubkey_pem") || opts.contains_key("pubkey_path") {
-                            let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
-                            let (pub_id, _) = apk_key_id_from_pubkey_pem(&pub_pem)
-                                .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
-                            if pub_id != id {
-                                return Err(ConfigError(format!(
-                                    "[{sec_name}] pubkey does not match private key"
-                                )));
-                            }
-                        }
-                        (
-                            id,
-                            vk,
-                            ApkKeyBackendConfig::LocalPemP256 { signing_key: sk },
-                        )
-                    }
-                    other => {
-                        return Err(ConfigError(format!(
-                            "[{sec_name}] unknown backend '{other}'"
-                        )))
-                    }
-                };
-
-                let key_id_hex = hex_encode(&key_id);
-                if let Some(explicit_id) = opts.get("key_id") {
-                    let parsed = decode_apk_key_id(explicit_id.trim())
-                        .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
-                    if parsed != key_id {
-                        return Err(ConfigError(format!(
-                            "[{sec_name}] configured key_id '{}' does not match derived '{}'",
-                            explicit_id.trim(),
-                            key_id_hex
-                        )));
-                    }
-                }
-                if apk_keys.iter().any(|k: &ApkKeyConfig| k.key_id == key_id) {
-                    return Err(ConfigError(format!("duplicate apk_key id '{key_id_hex}'")));
-                }
-                apk_keys.push(ApkKeyConfig {
-                    name: name.to_string(),
-                    key_id,
-                    key_id_hex,
-                    verifying_key,
-                    allowed_schemas,
-                    allowed_uids: key_allowed_uids,
-                    backend,
-                });
+                cfg.apk_keys.push(key);
             } else if let Some(name) = sec_name.strip_prefix("gpg_key ") {
-                let name = name.trim();
-                if name.is_empty() {
-                    return Err(ConfigError("empty [gpg_key] name".into()));
-                }
-                let raw_fpr = opts
-                    .get("pinned_subkey_fpr")
-                    .ok_or_else(|| ConfigError(format!("[{sec_name}] missing pinned_subkey_fpr")))?
-                    .trim();
-                let fpr = raw_fpr
-                    .strip_suffix('!')
-                    .unwrap_or(raw_fpr)
-                    .to_ascii_uppercase();
-                if fpr.len() != 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(ConfigError(format!(
-                        "[{sec_name}] pinned_subkey_fpr must be a 40-hex-char fingerprint"
-                    )));
-                }
-                let mut aliases: Vec<String> = opts
-                    .get("aliases")
-                    .map(|v| {
-                        v.split(|c: char| c == ',' || c.is_ascii_whitespace())
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&fpr)) {
-                    aliases.push(fpr.clone());
-                }
-                // Reject duplicate/ambiguous aliases or fingerprints across [gpg_key ...] sections.
-                let mut seen_local = std::collections::HashSet::new();
-                for alias in &aliases {
-                    if !is_valid_gpg_key_id(alias) {
-                        return Err(ConfigError(format!(
-                            "[{sec_name}] invalid GPG alias '{alias}'"
-                        )));
-                    }
-                    let norm = alias
-                        .strip_suffix('!')
-                        .unwrap_or(alias)
-                        .to_ascii_uppercase();
-                    if !seen_local.insert(norm.clone()) {
-                        return Err(ConfigError(format!(
-                            "[{sec_name}] duplicate alias '{alias}'"
-                        )));
-                    }
-                    for existing in &gpg_keys {
-                        if existing.pinned_subkey_fpr.eq_ignore_ascii_case(&norm)
-                            || existing.aliases.iter().any(|a| {
-                                a.strip_suffix('!').unwrap_or(a).eq_ignore_ascii_case(&norm)
-                            })
-                        {
-                            return Err(ConfigError(format!(
-                                "[{sec_name}] ambiguous GPG alias/fingerprint '{alias}' already defined in [gpg_key {}]",
-                                existing.name
-                            )));
-                        }
-                    }
-                }
-                let key_allowed_uids = parse_key_allowed_uids(opts, &allowed_uids, sec_name)?;
-                gpg_keys.push(GpgKeyConfig {
-                    name: name.to_string(),
-                    aliases,
-                    pinned_subkey_fpr: fpr,
-                    allowed_uids: key_allowed_uids,
-                });
+                let key =
+                    parse_gpg_key_section(name, sec_name, opts, &cfg.allowed_uids, &cfg.gpg_keys)?;
+                cfg.gpg_keys.push(key);
             } else if sec_name != "daemon" {
                 return Err(ConfigError(format!(
                     "unknown config section '[{sec_name}]'"
@@ -363,48 +146,7 @@ impl DaemonConfig {
             }
         }
 
-        let cfg = DaemonConfig {
-            socket_path,
-            allowed_uids,
-            status_uids,
-            gpg_agent_socket,
-            gnupghome,
-            gpg_bin,
-            expected_card_serial,
-            max_connections,
-            max_total_payload_bytes,
-            max_gpg_payload_bytes,
-            request_timeout_secs,
-            queue_timeout_secs,
-            backend_timeout_secs,
-            apk_keys,
-            gpg_keys,
-        };
-
-        // Mandatory expected_card_serial whenever any hardware backend is configured.
-        // Exception: allow local-only software GPG testing only if explicitly opted out via
-        // `allow_software_gpg = true` in [daemon].
-        let allow_sw_gpg = daemon
-            .get("allow_software_gpg")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-        let needs_hw_serial = cfg
-            .apk_keys
-            .iter()
-            .any(|k| matches!(k.backend, ApkKeyBackendConfig::GpgAgentP256 { .. }))
-            || (!cfg.gpg_keys.is_empty() && !allow_sw_gpg);
-
-        if needs_hw_serial && cfg.expected_card_serial.is_none() {
-            return Err(ConfigError(
-                "expected_card_serial is mandatory when hardware signing backends are configured"
-                    .into(),
-            ));
-        }
-
-        if !cfg.gpg_keys.is_empty() {
-            check_file_security(&cfg.gpg_bin, 0o022, "gpg_bin")?;
-        }
-
+        validate_hardware_policy(&cfg, daemon)?;
         Ok(cfg)
     }
 
@@ -414,6 +156,308 @@ impl DaemonConfig {
             k.pinned_subkey_fpr.eq_ignore_ascii_case(req) || k.aliases.iter().any(|a| a == req)
         })
     }
+}
+
+fn parse_daemon_section(daemon: &BTreeMap<String, String>) -> Result<DaemonConfig, ConfigError> {
+    let defaults = DaemonConfig::default();
+    let socket_path = daemon
+        .get("socket_path")
+        .map(PathBuf::from)
+        .unwrap_or(defaults.socket_path);
+    let current_uid = unsafe { libc::geteuid() };
+    let allowed_uids = match daemon.get("allowed_uids") {
+        Some(v) => parse_uid_list(v)?,
+        None => vec![current_uid],
+    };
+    let status_uids = match daemon.get("status_uids") {
+        Some(v) => parse_uid_list(v)?,
+        None => {
+            let mut u = allowed_uids.clone();
+            if !u.contains(&current_uid) {
+                u.push(current_uid);
+            }
+            if !u.contains(&0) {
+                u.push(0);
+            }
+            u
+        }
+    };
+
+    let gnupghome = daemon
+        .get("gnupghome")
+        .map(PathBuf::from)
+        .unwrap_or(defaults.gnupghome);
+    let gpg_agent_socket = match daemon.get("gpg_agent_socket") {
+        Some(v) => PathBuf::from(v),
+        None => gnupghome.join("S.gpg-agent"),
+    };
+    if !gpg_agent_socket.is_absolute() {
+        return Err(ConfigError(format!(
+            "gpg_agent_socket '{}' must be an absolute path",
+            gpg_agent_socket.display()
+        )));
+    }
+    let gpg_bin = daemon
+        .get("gpg_bin")
+        .map(PathBuf::from)
+        .unwrap_or(defaults.gpg_bin);
+    if !gpg_bin.is_absolute() {
+        return Err(ConfigError(format!(
+            "gpg_bin '{}' must be an absolute path",
+            gpg_bin.display()
+        )));
+    }
+
+    let expected_card_serial = match daemon.get("expected_card_serial") {
+        Some(s) if !s.is_empty() => {
+            let norm = s.trim().to_ascii_uppercase();
+            if !norm.bytes().all(|b| b.is_ascii_hexdigit()) || norm.len() < 16 {
+                return Err(ConfigError(format!("invalid expected_card_serial '{s}'")));
+            }
+            Some(norm)
+        }
+        _ => None,
+    };
+
+    Ok(DaemonConfig {
+        socket_path,
+        allowed_uids,
+        status_uids,
+        gpg_agent_socket,
+        gnupghome,
+        gpg_bin,
+        expected_card_serial,
+        max_connections: parse_ranged(daemon, "max_connections", 16, 1, 256)?,
+        max_total_payload_bytes: parse_ranged(
+            daemon,
+            "max_total_payload_bytes",
+            64 * 1024 * 1024,
+            1024,
+            512 * 1024 * 1024,
+        )?,
+        max_gpg_payload_bytes: parse_ranged(
+            daemon,
+            "max_gpg_payload_bytes",
+            16 * 1024 * 1024,
+            1024,
+            32 * 1024 * 1024,
+        )?,
+        request_timeout_secs: parse_ranged(daemon, "request_timeout_secs", 30, 1, 300)?,
+        queue_timeout_secs: parse_ranged(daemon, "queue_timeout_secs", 15, 1, 300)?,
+        backend_timeout_secs: parse_ranged(daemon, "backend_timeout_secs", 10, 1, 300)?,
+        apk_keys: Vec::new(),
+        gpg_keys: Vec::new(),
+    })
+}
+
+fn parse_apk_key_section(
+    raw_name: &str,
+    sec_name: &str,
+    opts: &BTreeMap<String, String>,
+    daemon_allowed_uids: &[u32],
+    base_dir: Option<&Path>,
+) -> Result<ApkKeyConfig, ConfigError> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(ConfigError("empty [apk_key] name".into()));
+    }
+    let backend_str = opts
+        .get("backend")
+        .ok_or_else(|| ConfigError(format!("[{sec_name}] missing backend")))?;
+    let allowed_schemas = match opts.get("allowed_schemas") {
+        Some(v) => split_list(v)
+            .map(|s| parse_schema(s).map_err(|e| ConfigError(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => vec![ADB_SCHEMA_INDEX],
+    };
+    if allowed_schemas.is_empty() {
+        return Err(ConfigError(format!(
+            "[{sec_name}] allowed_schemas cannot be empty"
+        )));
+    }
+    let key_allowed_uids = parse_key_allowed_uids(opts, daemon_allowed_uids, sec_name)?;
+
+    let (key_id, verifying_key, backend) = match backend_str.as_str() {
+        "gpg-agent-p256" => {
+            let keygrip = opts
+                .get("keygrip")
+                .ok_or_else(|| ConfigError(format!("[{sec_name}] missing keygrip")))?
+                .trim()
+                .to_ascii_uppercase();
+            if keygrip.len() != 40 || !keygrip.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ConfigError(format!(
+                    "[{sec_name}] keygrip must be 40 hex chars"
+                )));
+            }
+            let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
+            let (id, vk) = apk_key_id_from_pubkey_pem(&pub_pem)
+                .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
+            (id, vk, ApkKeyBackendConfig::GpgAgentP256 { keygrip })
+        }
+        "local-pem-p256" => {
+            if opts.contains_key("private_key_pem") {
+                return Err(ConfigError(format!(
+                    "[{sec_name}] inline private_key_pem is not supported; use private_key_path with mode 0600"
+                )));
+            }
+            let priv_path_raw = opts
+                .get("private_key_path")
+                .ok_or_else(|| ConfigError(format!("[{sec_name}] missing private_key_path")))?;
+            let priv_path = resolve_path(priv_path_raw, base_dir);
+            let priv_pem =
+                read_checked_file(&priv_path, 0o077, &format!("[{sec_name}] private_key_path"))?;
+            let (sk, vk, id) = parse_p256_private_key_pem(&priv_pem)
+                .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
+            if opts.contains_key("pubkey_pem") || opts.contains_key("pubkey_path") {
+                let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
+                let (pub_id, _) = apk_key_id_from_pubkey_pem(&pub_pem)
+                    .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
+                if pub_id != id {
+                    return Err(ConfigError(format!(
+                        "[{sec_name}] pubkey does not match private key"
+                    )));
+                }
+            }
+            (
+                id,
+                vk,
+                ApkKeyBackendConfig::LocalPemP256 { signing_key: sk },
+            )
+        }
+        other => {
+            return Err(ConfigError(format!(
+                "[{sec_name}] unknown backend '{other}'"
+            )))
+        }
+    };
+
+    let key_id_hex = hex_encode(&key_id);
+    if let Some(explicit_id) = opts.get("key_id") {
+        let parsed = decode_apk_key_id(explicit_id.trim())
+            .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
+        if parsed != key_id {
+            return Err(ConfigError(format!(
+                "[{sec_name}] configured key_id '{}' does not match derived '{}'",
+                explicit_id.trim(),
+                key_id_hex
+            )));
+        }
+    }
+
+    Ok(ApkKeyConfig {
+        name: name.to_string(),
+        key_id,
+        key_id_hex,
+        verifying_key,
+        allowed_schemas,
+        allowed_uids: key_allowed_uids,
+        backend,
+    })
+}
+
+fn parse_gpg_key_section(
+    raw_name: &str,
+    sec_name: &str,
+    opts: &BTreeMap<String, String>,
+    daemon_allowed_uids: &[u32],
+    existing_keys: &[GpgKeyConfig],
+) -> Result<GpgKeyConfig, ConfigError> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(ConfigError("empty [gpg_key] name".into()));
+    }
+    let raw_fpr = opts
+        .get("pinned_subkey_fpr")
+        .ok_or_else(|| ConfigError(format!("[{sec_name}] missing pinned_subkey_fpr")))?
+        .trim();
+    let fpr = raw_fpr
+        .strip_suffix('!')
+        .unwrap_or(raw_fpr)
+        .to_ascii_uppercase();
+    if fpr.len() != 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError(format!(
+            "[{sec_name}] pinned_subkey_fpr must be a 40-hex-char fingerprint"
+        )));
+    }
+    let mut aliases: Vec<String> = opts
+        .get("aliases")
+        .map(|v| split_list(v).map(String::from).collect())
+        .unwrap_or_default();
+    if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&fpr)) {
+        aliases.push(fpr.clone());
+    }
+    // Reject duplicate/ambiguous aliases or fingerprints across [gpg_key ...] sections.
+    let mut seen_local = std::collections::HashSet::new();
+    for alias in &aliases {
+        if !is_valid_gpg_key_id(alias) {
+            return Err(ConfigError(format!(
+                "[{sec_name}] invalid GPG alias '{alias}'"
+            )));
+        }
+        let norm = alias
+            .strip_suffix('!')
+            .unwrap_or(alias)
+            .to_ascii_uppercase();
+        if !seen_local.insert(norm.clone()) {
+            return Err(ConfigError(format!(
+                "[{sec_name}] duplicate alias '{alias}'"
+            )));
+        }
+        for existing in existing_keys {
+            if existing.pinned_subkey_fpr.eq_ignore_ascii_case(&norm)
+                || existing
+                    .aliases
+                    .iter()
+                    .any(|a| a.strip_suffix('!').unwrap_or(a).eq_ignore_ascii_case(&norm))
+            {
+                return Err(ConfigError(format!(
+                    "[{sec_name}] ambiguous GPG alias/fingerprint '{alias}' already defined in [gpg_key {}]",
+                    existing.name
+                )));
+            }
+        }
+    }
+    let key_allowed_uids = parse_key_allowed_uids(opts, daemon_allowed_uids, sec_name)?;
+    Ok(GpgKeyConfig {
+        name: name.to_string(),
+        aliases,
+        pinned_subkey_fpr: fpr,
+        allowed_uids: key_allowed_uids,
+    })
+}
+
+fn validate_hardware_policy(
+    cfg: &DaemonConfig,
+    daemon: &BTreeMap<String, String>,
+) -> Result<(), ConfigError> {
+    // Mandatory expected_card_serial whenever any hardware backend is configured.
+    // Exception: allow local-only software GPG testing only if explicitly opted out via
+    // `allow_software_gpg = true` in [daemon].
+    let allow_sw_gpg = daemon
+        .get("allow_software_gpg")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let needs_hw_serial = cfg
+        .apk_keys
+        .iter()
+        .any(|k| matches!(k.backend, ApkKeyBackendConfig::GpgAgentP256 { .. }))
+        || (!cfg.gpg_keys.is_empty() && !allow_sw_gpg);
+
+    if needs_hw_serial && cfg.expected_card_serial.is_none() {
+        return Err(ConfigError(
+            "expected_card_serial is mandatory when hardware signing backends are configured"
+                .into(),
+        ));
+    }
+    if !cfg.gpg_keys.is_empty() {
+        check_file_security(&cfg.gpg_bin, 0o022, "gpg_bin")?;
+    }
+    Ok(())
+}
+
+fn split_list(v: &str) -> impl Iterator<Item = &str> {
+    v.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
 }
 
 fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
@@ -528,10 +572,7 @@ fn load_pubkey_pem_option(
 
 fn parse_uid_list(v: &str) -> Result<Vec<u32>, ConfigError> {
     let mut out = Vec::new();
-    for tok in v.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-        if tok.is_empty() {
-            continue;
-        }
+    for tok in split_list(v) {
         let uid: u32 = tok
             .parse()
             .map_err(|_| ConfigError(format!("invalid UID '{tok}'")))?;
@@ -545,41 +586,20 @@ fn parse_uid_list(v: &str) -> Result<Vec<u32>, ConfigError> {
     Ok(out)
 }
 
-fn parse_usize(
+fn parse_ranged<T>(
     map: &BTreeMap<String, String>,
     key: &str,
-    default: usize,
-    min: usize,
-    max: usize,
-) -> Result<usize, ConfigError> {
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T, ConfigError>
+where
+    T: FromStr + PartialOrd + fmt::Display,
+{
     match map.get(key) {
         None => Ok(default),
         Some(v) => {
-            let n: usize = v
-                .trim()
-                .parse()
-                .map_err(|_| ConfigError(format!("invalid integer for {key}: '{v}'")))?;
-            if n < min || n > max {
-                return Err(ConfigError(format!(
-                    "{key}={n} out of allowed range {min}..={max}"
-                )));
-            }
-            Ok(n)
-        }
-    }
-}
-
-fn parse_u64(
-    map: &BTreeMap<String, String>,
-    key: &str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64, ConfigError> {
-    match map.get(key) {
-        None => Ok(default),
-        Some(v) => {
-            let n: u64 = v
+            let n: T = v
                 .trim()
                 .parse()
                 .map_err(|_| ConfigError(format!("invalid integer for {key}: '{v}'")))?;

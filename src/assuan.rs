@@ -1,4 +1,5 @@
 use crate::crypto::hex_encode;
+use crate::protocol::ErrorCode;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -36,34 +37,66 @@ impl fmt::Display for AssuanError {
 
 impl std::error::Error for AssuanError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerialCheckError {
+    Assuan(AssuanError),
+    Mismatch { expected: String, actual: String },
+}
+
+impl fmt::Display for SerialCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SerialCheckError::Assuan(e) => write!(f, "{e}"),
+            SerialCheckError::Mismatch { expected, actual } => {
+                write!(f, "card serial mismatch: expected {expected}, got {actual}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SerialCheckError {}
+
 fn map_io_err(e: io::Error) -> AssuanError {
     match e.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => AssuanError::Timeout,
-        io::ErrorKind::NotFound
-        | io::ErrorKind::ConnectionRefused
-        | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::UnexpectedEof => AssuanError::Unavailable(e.to_string()),
+        // Connection failures, EOFs, and other socket I/O errors map to transient unavailability.
         _ => AssuanError::Unavailable(e.to_string()),
     }
 }
 
+/// Shared text-based classifier used by both Assuan `ERR` messages and `gpg` stderr.
+pub fn classify_gpg_error_text(msg: &str) -> Option<ErrorCode> {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("operation cancelled")
+        || lower.contains("operation canceled")
+        || lower.contains("bad pin")
+        || lower.contains("pinentry")
+        || lower.contains("pin blocked")
+        || lower.contains("passphrase")
+    {
+        return Some(ErrorCode::CardLocked);
+    }
+    if lower.contains("no such device")
+        || lower.contains("card not present")
+        || lower.contains("card removed")
+        || lower.contains("no scdaemon")
+        || lower.contains("no agent running")
+        || lower.contains("can't connect to the agent")
+    {
+        return Some(ErrorCode::BackendUnavailable);
+    }
+    None
+}
+
 /// Classify GnuPG / Assuan error codes using libgpg-error `err-codes.h.in` definitions.
 pub fn classify_err(code: u32, msg: &str) -> AssuanError {
-    let lower = msg.to_ascii_lowercase();
     let err_no = code & 0xFFFF;
     // libgpg-error codes:
     //   85  = GPG_ERR_NO_PIN_ENTRY
     //   87  = GPG_ERR_BAD_PIN
     //   99  = GPG_ERR_CANCELED
     //   130 = GPG_ERR_PIN_BLOCKED
-    if matches!(err_no, 85 | 87 | 99 | 130)
-        || lower.contains("operation cancelled")
-        || lower.contains("operation canceled")
-        || lower.contains("bad pin")
-        || lower.contains("pinentry")
-        || lower.contains("pin blocked")
-    {
+    if matches!(err_no, 85 | 87 | 99 | 130) {
         return AssuanError::CardLocked(format!("ERR {code} {msg}"));
     }
     // libgpg-error codes:
@@ -73,17 +106,18 @@ pub fn classify_err(code: u32, msg: &str) -> AssuanError {
     //   111 = GPG_ERR_INV_CARD
     //   112 = GPG_ERR_CARD_NOT_PRESENT
     //   119 = GPG_ERR_NO_SCDAEMON
-    if matches!(err_no, 108 | 109 | 110 | 111 | 112 | 119)
-        || lower.contains("no such device")
-        || lower.contains("card not present")
-        || lower.contains("card removed")
-        || lower.contains("no scdaemon")
-    {
+    if matches!(err_no, 108 | 109 | 110 | 111 | 112 | 119) {
         return AssuanError::Unavailable(format!("ERR {code} {msg}"));
     }
-    AssuanError::Remote {
-        code,
-        message: msg.to_string(),
+    match classify_gpg_error_text(msg) {
+        Some(ErrorCode::CardLocked) => AssuanError::CardLocked(format!("ERR {code} {msg}")),
+        Some(ErrorCode::BackendUnavailable) => {
+            AssuanError::Unavailable(format!("ERR {code} {msg}"))
+        }
+        _ => AssuanError::Remote {
+            code,
+            message: msg.to_string(),
+        },
     }
 }
 
@@ -352,6 +386,24 @@ impl AssuanClient {
         }
     }
 
+    /// Connect to `gpg-agent`, capture `agent_pid` (best-effort), and verify exact card serial.
+    pub fn connect_expecting_serial(
+        socket_path: &Path,
+        expected_serial: &str,
+        deadline: Instant,
+    ) -> Result<(Self, Option<String>, String), SerialCheckError> {
+        let mut client = Self::connect(socket_path, deadline).map_err(SerialCheckError::Assuan)?;
+        let agent_pid = client.agent_pid().ok();
+        let actual = client.serialno().map_err(SerialCheckError::Assuan)?;
+        if !actual.eq_ignore_ascii_case(expected_serial) {
+            return Err(SerialCheckError::Mismatch {
+                expected: expected_serial.to_string(),
+                actual,
+            });
+        }
+        Ok((client, agent_pid, actual))
+    }
+
     pub fn agent_pid(&mut self) -> Result<String, AssuanError> {
         let resp = self.command("GETINFO pid", None)?;
         let pid = String::from_utf8_lossy(&resp.data).trim().to_string();
@@ -455,25 +507,8 @@ pub fn unescape_assuan_data(src: &[u8], out: &mut Vec<u8>) -> Result<(), AssuanE
     Ok(())
 }
 
-pub fn escape_assuan_data(src: &[u8]) -> String {
+fn append_escaped_assuan_data(src: &[u8], out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(src.len() + 8);
-    for &b in src {
-        if b == b'%' || !(0x20..=0x7e).contains(&b) {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-fn format_assuan_data_line_zeroizing(src: &[u8]) -> Zeroizing<Vec<u8>> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = Zeroizing::new(Vec::with_capacity(src.len() * 3 + 4));
-    out.extend_from_slice(b"D ");
     for &b in src {
         if b == b'%' || !(0x20..=0x7e).contains(&b) {
             out.push(b'%');
@@ -483,6 +518,19 @@ fn format_assuan_data_line_zeroizing(src: &[u8]) -> Zeroizing<Vec<u8>> {
             out.push(b);
         }
     }
+}
+
+pub fn escape_assuan_data(src: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(src.len() + 8);
+    append_escaped_assuan_data(src, &mut buf);
+    // `append_escaped_assuan_data` emits only printable ASCII (0x20..=0x7e).
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+pub fn format_assuan_data_line_zeroizing(src: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(src.len() * 3 + 4));
+    out.extend_from_slice(b"D ");
+    append_escaped_assuan_data(src, &mut out);
     out.push(b'\n');
     out
 }
@@ -532,6 +580,28 @@ mod tests {
         let mut out = Vec::new();
         unescape_assuan_data(esc.as_bytes(), &mut out).unwrap();
         assert_eq!(out, raw);
+
+        let line = format_assuan_data_line_zeroizing(raw);
+        assert_eq!(&line[..], b"D pin%2512%0D%0A%00%80%FFend\n");
+    }
+
+    #[test]
+    fn classify_gpg_error_text_matches_assuan_and_gpg_cli() {
+        for msg in ["PIN blocked", "missing passphrase", "Operation cancelled"] {
+            assert_eq!(classify_gpg_error_text(msg), Some(ErrorCode::CardLocked));
+        }
+        for msg in [
+            "no scdaemon",
+            "no agent running",
+            "can't connect to the agent",
+            "card removed",
+        ] {
+            assert_eq!(
+                classify_gpg_error_text(msg),
+                Some(ErrorCode::BackendUnavailable)
+            );
+        }
+        assert_eq!(classify_gpg_error_text("some other failure"), None);
     }
 
     #[test]

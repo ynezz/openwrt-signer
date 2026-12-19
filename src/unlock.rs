@@ -132,20 +132,9 @@ pub fn run_unlock(cfg: &DaemonConfig, pin: &Zeroizing<String>) -> Result<(), Str
     })?;
 
     let deadline = Instant::now() + Duration::from_secs(cfg.request_timeout_secs.max(15));
-    let mut client = AssuanClient::connect(&cfg.gpg_agent_socket, deadline).map_err(|e| {
-        format!(
-            "failed connecting to {}: {e}",
-            cfg.gpg_agent_socket.display()
-        )
-    })?;
-    let actual_serial = client
-        .serialno()
-        .map_err(|e| format!("SCD SERIALNO failed: {e}"))?;
-    if !actual_serial.eq_ignore_ascii_case(expected_serial) {
-        return Err(format!(
-            "ABORT: card serial mismatch! expected {expected_serial}, got {actual_serial}"
-        ));
-    }
+    let (_client, _pid, actual_serial) =
+        AssuanClient::connect_expecting_serial(&cfg.gpg_agent_socket, expected_serial, deadline)
+            .map_err(|e| format!("ABORT: {e}"))?;
     eprintln!("Verified Nitrokey serial: {actual_serial}");
 
     // 1. Unlock PW1 0x81 (SIG) via gpg --batch --pinentry-mode loopback --passphrase-fd <pipe_r>
@@ -164,16 +153,12 @@ pub fn run_unlock(cfg: &DaemonConfig, pin: &Zeroizing<String>) -> Result<(), Str
         _ => None,
     });
     if let Some(keygrip) = aut_keygrip {
-        let mut aut_client = AssuanClient::connect(&cfg.gpg_agent_socket, deadline)
-            .map_err(|e| format!("failed connecting to gpg-agent for AUT unlock: {e}"))?;
-        let aut_serial = aut_client
-            .serialno()
-            .map_err(|e| format!("SCD SERIALNO before AUT unlock failed: {e}"))?;
-        if !aut_serial.eq_ignore_ascii_case(expected_serial) {
-            return Err(format!(
-                "ABORT: card serial changed before AUT unlock! expected {expected_serial}, got {aut_serial}"
-            ));
-        }
+        let (mut aut_client, _pid, _serial) = AssuanClient::connect_expecting_serial(
+            &cfg.gpg_agent_socket,
+            expected_serial,
+            deadline,
+        )
+        .map_err(|e| format!("ABORT before AUT unlock: {e}"))?;
         let prompted = aut_client
             .unlock_aut_p256(keygrip, pin.as_bytes())
             .map_err(|e| format!("PW1 0x82 (AUT) unlock failed: {e}"))?;

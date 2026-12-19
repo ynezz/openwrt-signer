@@ -1,4 +1,4 @@
-use crate::assuan::{AssuanClient, AssuanError};
+use crate::assuan::{classify_gpg_error_text, AssuanClient, AssuanError, SerialCheckError};
 use crate::config::{ApkKeyBackendConfig, ApkKeyConfig, DaemonConfig};
 use crate::crypto::{
     encode_minimal_der_ecdsa, parse_gcrypt_ecdsa_sexp, sha512_truncated_32,
@@ -152,26 +152,17 @@ impl GpgAgentP256Backend {
                 "expected_card_serial is not configured",
             )));
         }
-        let mut client =
-            AssuanClient::connect(&self.socket_path, deadline).map_err(|e| match e {
-                AssuanError::Unavailable(m) => ConnectStageError::TransientUnavailable(m),
-                other => ConnectStageError::Fatal(map_assuan_err(other)),
-            })?;
-        let agent_pid = client.agent_pid().ok();
-        let serial = client.serialno().map_err(|e| match e {
-            AssuanError::Unavailable(m) => ConnectStageError::TransientUnavailable(m),
-            other => ConnectStageError::Fatal(map_assuan_err(other)),
-        })?;
-        if !serial.eq_ignore_ascii_case(&self.expected_serial) {
-            return Err(ConnectStageError::Fatal(BackendError::new(
-                ErrorCode::BackendUnavailable,
-                format!(
-                    "card serial mismatch: expected {}, got {serial}",
-                    self.expected_serial
-                ),
-            )));
-        }
-        Ok((client, agent_pid, serial))
+        AssuanClient::connect_expecting_serial(&self.socket_path, &self.expected_serial, deadline)
+            .map_err(|e| match e {
+                SerialCheckError::Assuan(AssuanError::Unavailable(m)) => {
+                    ConnectStageError::TransientUnavailable(m)
+                }
+                SerialCheckError::Assuan(other) => ConnectStageError::Fatal(map_assuan_err(other)),
+                SerialCheckError::Mismatch { .. } => ConnectStageError::Fatal(BackendError::new(
+                    ErrorCode::BackendUnavailable,
+                    e.to_string(),
+                )),
+            })
     }
 }
 
@@ -275,6 +266,13 @@ pub struct GpgCliBackend {
     pub expected_serial: Option<String>,
 }
 
+struct GpgRunOutput {
+    status: std::process::ExitStatus,
+    write_res: std::io::Result<()>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 impl GpgCliBackend {
     fn check_card_serial(
         &self,
@@ -283,36 +281,18 @@ impl GpgCliBackend {
         let Some(expected) = &self.expected_serial else {
             return Ok((None, None));
         };
-        let mut client =
-            AssuanClient::connect(&self.gpg_agent_socket, deadline).map_err(map_assuan_err)?;
-        let agent_pid = client.agent_pid().ok();
-        let serial = client.serialno().map_err(map_assuan_err)?;
-        if !serial.eq_ignore_ascii_case(expected) {
-            return Err(BackendError::new(
-                ErrorCode::BackendUnavailable,
-                format!("card serial mismatch: expected {expected}, got {serial}"),
-            ));
-        }
+        let (_client, agent_pid, serial) =
+            AssuanClient::connect_expecting_serial(&self.gpg_agent_socket, expected, deadline)
+                .map_err(|e| match e {
+                    SerialCheckError::Assuan(a) => map_assuan_err(a),
+                    SerialCheckError::Mismatch { .. } => {
+                        BackendError::new(ErrorCode::BackendUnavailable, e.to_string())
+                    }
+                })?;
         Ok((agent_pid, Some(serial)))
     }
-}
 
-impl GpgBackend for GpgCliBackend {
-    fn detach_sign(
-        &self,
-        pinned_subkey_fpr: &str,
-        payload: &[u8],
-        comment: Option<&str>,
-        deadline: Instant,
-    ) -> Result<SignOutput, BackendError> {
-        if Instant::now() >= deadline {
-            return Err(BackendError::new(
-                ErrorCode::BackendTimeout,
-                "request deadline exceeded",
-            ));
-        }
-        let (agent_pid, card_serial) = self.check_card_serial(deadline)?;
-
+    fn build_gpg_command(&self, pinned_subkey_fpr: &str, comment: Option<&str>) -> Command {
         let pinned_arg = format!("{pinned_subkey_fpr}!");
         let mut cmd = Command::new(&self.gpg_bin);
         cmd.arg("--no-version")
@@ -336,7 +316,14 @@ impl GpgBackend for GpgCliBackend {
             .stderr(Stdio::piped());
         // Put gpg in its own process group so timeout kills gpg and any child holding pipes.
         cmd.process_group(0);
+        cmd
+    }
 
+    fn run_gpg_subprocess(
+        mut cmd: Command,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<GpgRunOutput, BackendError> {
         let mut child = cmd.spawn().map_err(|e| {
             BackendError::new(
                 ErrorCode::BackendUnavailable,
@@ -392,70 +379,81 @@ impl GpgBackend for GpgCliBackend {
                 format!("failed reading gpg stderr: {e}"),
             )
         })?;
-
-        if !status.success() {
-            let err_text = String::from_utf8_lossy(&stderr_bytes);
-            let lower = err_text.to_ascii_lowercase();
-            let code = if lower.contains("operation cancelled")
-                || lower.contains("operation canceled")
-                || lower.contains("pinentry")
-                || lower.contains("bad pin")
-                || lower.contains("passphrase")
-            {
-                ErrorCode::CardLocked
-            } else if lower.contains("no such device")
-                || lower.contains("card not present")
-                || lower.contains("card removed")
-                || lower.contains("no agent running")
-                || lower.contains("can't connect to the agent")
-            {
-                ErrorCode::BackendUnavailable
-            } else {
-                ErrorCode::BackendError
-            };
-            let msg = err_text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(BackendError::new(
-                code,
-                if msg.is_empty() {
-                    format!("gpg exited with status {status}")
-                } else {
-                    msg
-                },
-            ));
-        }
-
-        if let Err(e) = write_res {
-            return Err(BackendError::new(
-                ErrorCode::BackendError,
-                format!("failed writing payload to gpg stdin: {e}"),
-            ));
-        }
         let stdout_bytes = stdout_res.map_err(|e| {
             BackendError::new(
                 ErrorCode::BackendError,
                 format!("failed reading gpg stdout: {e}"),
             )
         })?;
+        Ok(GpgRunOutput {
+            status,
+            write_res,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
+    }
 
-        if stdout_bytes.len() > MAX_GPG_RESPONSE_LEN {
+    fn classify_gpg_failure(status: std::process::ExitStatus, stderr_bytes: &[u8]) -> BackendError {
+        let err_text = String::from_utf8_lossy(stderr_bytes);
+        let code = classify_gpg_error_text(&err_text).unwrap_or(ErrorCode::BackendError);
+        let msg = err_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        BackendError::new(
+            code,
+            if msg.is_empty() {
+                format!("gpg exited with status {status}")
+            } else {
+                msg
+            },
+        )
+    }
+}
+
+impl GpgBackend for GpgCliBackend {
+    fn detach_sign(
+        &self,
+        pinned_subkey_fpr: &str,
+        payload: &[u8],
+        comment: Option<&str>,
+        deadline: Instant,
+    ) -> Result<SignOutput, BackendError> {
+        if Instant::now() >= deadline {
+            return Err(BackendError::new(
+                ErrorCode::BackendTimeout,
+                "request deadline exceeded",
+            ));
+        }
+        let (agent_pid, card_serial) = self.check_card_serial(deadline)?;
+        let cmd = self.build_gpg_command(pinned_subkey_fpr, comment);
+        let run = Self::run_gpg_subprocess(cmd, payload, deadline)?;
+
+        if !run.status.success() {
+            return Err(Self::classify_gpg_failure(run.status, &run.stderr));
+        }
+        if let Err(e) = run.write_res {
+            return Err(BackendError::new(
+                ErrorCode::BackendError,
+                format!("failed writing payload to gpg stdin: {e}"),
+            ));
+        }
+        if run.stdout.len() > MAX_GPG_RESPONSE_LEN {
             return Err(BackendError::new(
                 ErrorCode::BackendError,
                 "gpg signature output exceeded 64 KiB cap",
             ));
         }
-        if !stdout_bytes.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
+        if !run.stdout.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
             return Err(BackendError::new(
                 ErrorCode::BackendError,
                 "gpg did not output an ASCII-armored PGP signature",
             ));
         }
         Ok(SignOutput {
-            signature: stdout_bytes,
+            signature: run.stdout,
             agent_pid,
             card_serial,
         })

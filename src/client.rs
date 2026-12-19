@@ -1,6 +1,6 @@
-use crate::crypto::{parse_strict_der_ecdsa, ADB_SIGN_V0_INPUT_LEN};
+use crate::crypto::{decode_apk_key_id, parse_strict_der_ecdsa, ADB_SIGN_V0_INPUT_LEN};
 use crate::protocol::{
-    read_frame_body_and_eof, read_frame_header, write_frame, MAX_APK_RESPONSE_LEN,
+    read_frame_body_and_eof, read_frame_header, write_frame, APK_DIGEST_NAME, MAX_APK_RESPONSE_LEN,
     MAX_GPG_RESPONSE_LEN,
 };
 use std::collections::BTreeMap;
@@ -106,20 +106,16 @@ pub fn sign_apk(
     payload: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, ClientError> {
-    if digest != "sha512" {
+    if digest != APK_DIGEST_NAME {
         return Err(ClientError::new(
             "invalid_request",
-            format!("unsupported digest '{digest}' (expected sha512)"),
+            format!("unsupported digest '{digest}' (expected {APK_DIGEST_NAME})"),
         ));
     }
-    if key_id.len() != 32
-        || !key_id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if let Err(e) = decode_apk_key_id(key_id) {
         return Err(ClientError::new(
             "invalid_request",
-            format!("invalid apk key_id '{key_id}' (expected 32 lowercase hex chars)"),
+            format!("invalid apk key_id '{key_id}': {e}"),
         ));
     }
     if payload.len() != ADB_SIGN_V0_INPUT_LEN {

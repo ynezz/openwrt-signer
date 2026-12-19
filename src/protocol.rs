@@ -1,3 +1,4 @@
+use crate::crypto::{decode_apk_key_id, ADB_SIGN_V0_INPUT_LEN};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -8,6 +9,72 @@ pub const MAX_HEADER_LEN: usize = 4096;
 pub const MAX_APK_RESPONSE_LEN: usize = 72;
 pub const MAX_GPG_RESPONSE_LEN: usize = 65536;
 pub const MAX_GPG_COMMENT_LEN: usize = 256;
+pub const APK_DIGEST_NAME: &str = "sha512";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    ApkSign,
+    GpgDetachSign,
+    Status,
+}
+
+impl Op {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "apk_sign" => Some(Op::ApkSign),
+            "gpg_detach_sign" => Some(Op::GpgDetachSign),
+            "status" => Some(Op::Status),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Op::ApkSign => "apk_sign",
+            Op::GpgDetachSign => "gpg_detach_sign",
+            Op::Status => "status",
+        }
+    }
+
+    pub fn allowed_headers(self) -> &'static [&'static str] {
+        match self {
+            Op::ApkSign => &["v", "op", "digest", "key_id"],
+            Op::GpgDetachSign => &["v", "op", "key_id", "comment"],
+            Op::Status => &["v", "op"],
+        }
+    }
+
+    pub fn max_body_len(self, max_gpg_payload_bytes: usize) -> usize {
+        match self {
+            Op::ApkSign => ADB_SIGN_V0_INPUT_LEN,
+            Op::GpgDetachSign => max_gpg_payload_bytes,
+            Op::Status => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedRequest {
+    ApkSign {
+        key_id: [u8; 16],
+        key_id_hex: String,
+    },
+    GpgDetachSign {
+        key_id: String,
+        comment: Option<String>,
+    },
+    Status,
+}
+
+impl ParsedRequest {
+    pub fn op(&self) -> Op {
+        match self {
+            ParsedRequest::ApkSign { .. } => Op::ApkSign,
+            ParsedRequest::GpgDetachSign { .. } => Op::GpgDetachSign,
+            ParsedRequest::Status => Op::Status,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
@@ -71,7 +138,14 @@ impl fmt::Display for ProtoError {
     }
 }
 
-impl std::error::Error for ProtoError {}
+impl std::error::Error for ProtoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ProtoError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for ProtoError {
     fn from(e: io::Error) -> Self {
@@ -336,8 +410,10 @@ pub fn write_frame(
     Ok(())
 }
 
-/// Validate operation-specific header allowlist and required keys.
-pub fn validate_request_headers(headers: &BTreeMap<String, String>) -> Result<&str, ProtoError> {
+/// Validate operation-specific header allowlist and required keys into a typed request.
+pub fn validate_request_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<ParsedRequest, ProtoError> {
     match headers.get("v").map(String::as_str) {
         Some("1") => {}
         _ => {
@@ -346,43 +422,41 @@ pub fn validate_request_headers(headers: &BTreeMap<String, String>) -> Result<&s
             ))
         }
     }
-    let op = headers
+    let op_str = headers
         .get("op")
         .map(String::as_str)
         .ok_or_else(|| ProtoError::InvalidFrame("missing op".into()))?;
+    let op = Op::parse(op_str)
+        .ok_or_else(|| ProtoError::InvalidFrame(format!("unknown op '{op_str}'")))?;
 
-    let allowed: &[&str] = match op {
-        "apk_sign" => &["v", "op", "digest", "key_id"],
-        "gpg_detach_sign" => &["v", "op", "key_id", "comment"],
-        "status" => &["v", "op"],
-        _ => return Err(ProtoError::InvalidFrame(format!("unknown op '{op}'"))),
-    };
-
+    let allowed = op.allowed_headers();
     for key in headers.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(ProtoError::InvalidFrame(format!(
-                "unexpected header '{key}' for op '{op}'"
+                "unexpected header '{key}' for op '{}'",
+                op.as_str()
             )));
         }
     }
 
     match op {
-        "apk_sign" => {
-            if headers.get("digest").map(String::as_str) != Some("sha512") {
-                return Err(ProtoError::InvalidFrame(
-                    "apk_sign requires digest=sha512".into(),
-                ));
+        Op::ApkSign => {
+            if headers.get("digest").map(String::as_str) != Some(APK_DIGEST_NAME) {
+                return Err(ProtoError::InvalidFrame(format!(
+                    "apk_sign requires digest={APK_DIGEST_NAME}"
+                )));
             }
-            let kid = headers
+            let kid_str = headers
                 .get("key_id")
                 .ok_or_else(|| ProtoError::InvalidFrame("apk_sign requires key_id".into()))?;
-            if kid.len() != 32 || !kid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                return Err(ProtoError::InvalidFrame(
-                    "apk_sign key_id must be 32 lowercase hex chars".into(),
-                ));
-            }
+            let key_id = decode_apk_key_id(kid_str)
+                .map_err(|e| ProtoError::InvalidFrame(format!("apk_sign {e}")))?;
+            Ok(ParsedRequest::ApkSign {
+                key_id,
+                key_id_hex: kid_str.clone(),
+            })
         }
-        "gpg_detach_sign" => {
+        Op::GpgDetachSign => {
             let kid = headers.get("key_id").ok_or_else(|| {
                 ProtoError::InvalidFrame("gpg_detach_sign requires key_id".into())
             })?;
@@ -391,22 +465,23 @@ pub fn validate_request_headers(headers: &BTreeMap<String, String>) -> Result<&s
                     "invalid gpg_detach_sign key_id".into(),
                 ));
             }
-            if let Some(comment) = headers.get("comment") {
-                if comment.is_empty()
-                    || comment.len() > MAX_GPG_COMMENT_LEN
-                    || !is_printable_ascii(comment)
-                {
+            let comment = if let Some(c) = headers.get("comment") {
+                if c.is_empty() || c.len() > MAX_GPG_COMMENT_LEN || !is_printable_ascii(c) {
                     return Err(ProtoError::InvalidFrame(
                         "invalid gpg_detach_sign comment".into(),
                     ));
                 }
-            }
+                Some(c.clone())
+            } else {
+                None
+            };
+            Ok(ParsedRequest::GpgDetachSign {
+                key_id: kid.clone(),
+                comment,
+            })
         }
-        "status" => {}
-        _ => unreachable!(),
+        Op::Status => Ok(ParsedRequest::Status),
     }
-
-    Ok(op)
 }
 
 #[cfg(test)]
@@ -445,8 +520,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            validate_request_headers(&ok_gpg).unwrap(),
-            "gpg_detach_sign"
+            validate_request_headers(&ok_gpg).unwrap().op(),
+            Op::GpgDetachSign
         );
     }
 
@@ -459,7 +534,10 @@ mod tests {
 
         let (hdrs, blen) = read_frame_header(&mut b, deadline).unwrap();
         assert_eq!(blen, 0);
-        assert_eq!(validate_request_headers(&hdrs).unwrap(), "status");
+        assert_eq!(
+            validate_request_headers(&hdrs).unwrap(),
+            ParsedRequest::Status
+        );
         let body = read_frame_body_and_eof(&mut b, blen, 0, deadline).unwrap();
         assert!(body.is_empty());
 
@@ -470,5 +548,10 @@ mod tests {
         c.shutdown(Shutdown::Write).unwrap();
         let (_hdrs, blen) = read_frame_header(&mut d, deadline).unwrap();
         assert!(read_frame_body_and_eof(&mut d, blen, 0, deadline).is_err());
+
+        // ProtoError::Io preserves underlying io::Error as Error::source()
+        let io_err = ProtoError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe"));
+        assert!(std::error::Error::source(&io_err).is_some());
+        assert!(std::error::Error::source(&ProtoError::Timeout).is_none());
     }
 }

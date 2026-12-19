@@ -3,10 +3,10 @@ use crate::backend::{
     GpgBackend, GpgCliBackend, SignOutput,
 };
 use crate::config::DaemonConfig;
-use crate::crypto::{decode_apk_key_id, hex_encode, validate_apk_payload, ADB_SIGN_V0_INPUT_LEN};
+use crate::crypto::{hex_encode, validate_apk_payload, ADB_SIGN_V0_INPUT_LEN};
 use crate::protocol::{
     read_frame_body_and_eof, read_frame_header, sanitize_error_line, validate_request_headers,
-    write_frame, ErrorCode, ProtoError,
+    write_frame, ErrorCode, Op, ParsedRequest, ProtoError,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -213,8 +213,9 @@ fn try_acquire_conn(counter: &Arc<AtomicUsize>, max: usize) -> Option<Connection
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
+    #[default]
     Unknown,
     Ok,
     Locked,
@@ -232,23 +233,43 @@ impl SlotState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Aut = 0,
+    Sig = 1,
+}
+
+impl Slot {
+    fn other(self) -> Self {
+        match self {
+            Slot::Aut => Slot::Sig,
+            Slot::Sig => Slot::Aut,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SlotTelemetry {
+    state: SlotState,
+    last_ok_epoch: u64,
+}
+
 #[derive(Debug, Default)]
 struct TelemetryState {
-    aut_state: Option<SlotState>,
-    aut_last_ok_epoch: u64,
-    sig_state: Option<SlotState>,
-    sig_last_ok_epoch: u64,
+    slots: [SlotTelemetry; 2],
     last_seen_serial: Option<String>,
     last_seen_agent_pid: Option<String>,
 }
 
 impl TelemetryState {
-    fn aut_state(&self) -> SlotState {
-        self.aut_state.unwrap_or(SlotState::Unknown)
+    fn slot(&self, slot: Slot) -> SlotTelemetry {
+        self.slots[slot as usize]
     }
-    fn sig_state(&self) -> SlotState {
-        self.sig_state.unwrap_or(SlotState::Unknown)
+
+    fn slot_mut(&mut self, slot: Slot) -> &mut SlotTelemetry {
+        &mut self.slots[slot as usize]
     }
+
     /// Invalidate volatile slot unlock states whenever card disappears, card serial changes,
     /// OR gpg-agent restarts (different `agent_pid`), while preserving historical `*_last_ok_epoch`.
     fn note_card_info(&mut self, info: &CardInfo) {
@@ -259,8 +280,8 @@ impl TelemetryState {
                 || self.last_seen_serial.is_some()
                 || self.last_seen_agent_pid.is_some()
             {
-                self.aut_state = Some(SlotState::Unknown);
-                self.sig_state = Some(SlotState::Unknown);
+                self.slots[Slot::Aut as usize].state = SlotState::Unknown;
+                self.slots[Slot::Sig as usize].state = SlotState::Unknown;
             }
             self.last_seen_serial = info.serial.clone();
             self.last_seen_agent_pid = info.agent_pid.clone();
@@ -349,62 +370,43 @@ impl ServerState {
         }
     }
 
-    fn record_aut(&self, res: &Result<SignOutput, BackendError>) {
+    fn record_slot(&self, slot: Slot, res: &Result<SignOutput, BackendError>) {
         let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let other = slot.other();
         match res {
             Ok(out) => {
                 if out.agent_pid.is_some() {
                     if t.last_seen_agent_pid.is_some() && t.last_seen_agent_pid != out.agent_pid {
-                        t.sig_state = Some(SlotState::Unknown);
+                        t.slot_mut(other).state = SlotState::Unknown;
                     }
                     t.last_seen_agent_pid = out.agent_pid.clone();
                 }
                 if out.card_serial.is_some() {
                     if t.last_seen_serial.is_some() && t.last_seen_serial != out.card_serial {
-                        t.sig_state = Some(SlotState::Unknown);
+                        t.slot_mut(other).state = SlotState::Unknown;
                     }
                     t.last_seen_serial = out.card_serial.clone();
                 }
-                t.aut_state = Some(SlotState::Ok);
-                t.aut_last_ok_epoch = unix_now();
+                let entry = t.slot_mut(slot);
+                entry.state = SlotState::Ok;
+                entry.last_ok_epoch = unix_now();
             }
             Err(e) => {
-                t.aut_state = Some(match e.code {
+                t.slot_mut(slot).state = match e.code {
                     ErrorCode::CardLocked => SlotState::Locked,
                     ErrorCode::BackendUnavailable => SlotState::Unknown,
                     _ => SlotState::Error,
-                });
+                };
             }
         }
     }
 
-    fn record_sig(&self, res: &Result<SignOutput, BackendError>) {
-        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        match res {
-            Ok(out) => {
-                if out.agent_pid.is_some() {
-                    if t.last_seen_agent_pid.is_some() && t.last_seen_agent_pid != out.agent_pid {
-                        t.aut_state = Some(SlotState::Unknown);
-                    }
-                    t.last_seen_agent_pid = out.agent_pid.clone();
-                }
-                if out.card_serial.is_some() {
-                    if t.last_seen_serial.is_some() && t.last_seen_serial != out.card_serial {
-                        t.aut_state = Some(SlotState::Unknown);
-                    }
-                    t.last_seen_serial = out.card_serial.clone();
-                }
-                t.sig_state = Some(SlotState::Ok);
-                t.sig_last_ok_epoch = unix_now();
-            }
-            Err(e) => {
-                t.sig_state = Some(match e.code {
-                    ErrorCode::CardLocked => SlotState::Locked,
-                    ErrorCode::BackendUnavailable => SlotState::Unknown,
-                    _ => SlotState::Error,
-                });
-            }
-        }
+    fn queue_deadline(&self, req_deadline: Instant) -> Instant {
+        req_deadline.min(Instant::now() + Duration::from_secs(self.config.queue_timeout_secs))
+    }
+
+    fn backend_deadline(&self, req_deadline: Instant) -> Instant {
+        req_deadline.min(Instant::now() + Duration::from_secs(self.config.backend_timeout_secs))
     }
 }
 
@@ -628,6 +630,333 @@ fn send_error(
     r
 }
 
+struct AuditCtx {
+    peer: PeerCred,
+    op: &'static str,
+    key_id: String,
+    payload_sha256: String,
+    started: Instant,
+}
+
+impl AuditCtx {
+    fn new(peer: PeerCred, started: Instant) -> Self {
+        Self {
+            peer,
+            op: "unknown",
+            key_id: "-".into(),
+            payload_sha256: "-".into(),
+            started,
+        }
+    }
+
+    fn log(&self, result: &str, code: &str) {
+        let latency_ms = self.started.elapsed().as_millis();
+        eprintln!(
+            "audit peer_uid={} peer_gid={} peer_pid={} op={} key_id={} payload_sha256={} latency_ms={} result={} code={}",
+            self.peer.uid,
+            self.peer.gid,
+            self.peer.pid,
+            self.op,
+            self.key_id,
+            self.payload_sha256,
+            latency_ms,
+            result,
+            code
+        );
+    }
+}
+
+struct ConnError {
+    code: ErrorCode,
+    client_msg: String,
+    audit_result: &'static str,
+    log_detail: Option<String>,
+}
+
+impl ConnError {
+    fn err(code: ErrorCode, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            client_msg: msg.into(),
+            audit_result: "err",
+            log_detail: None,
+        }
+    }
+
+    fn denied(msg: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::InvalidRequest,
+            client_msg: msg.into(),
+            audit_result: "denied",
+            log_detail: None,
+        }
+    }
+
+    fn backend(e: BackendError) -> Self {
+        Self {
+            code: e.code,
+            client_msg: e.code.client_message().into(),
+            audit_result: "err",
+            log_detail: Some(e.message),
+        }
+    }
+}
+
+struct ConnResponse {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn read_and_authorize_request(
+    state: &ServerState,
+    stream: &mut UnixStream,
+    deadline: Instant,
+    audit: &mut AuditCtx,
+) -> Result<(ParsedRequest, Vec<u8>, MemoryGuard), ConnError> {
+    // Fail closed immediately on completely unauthorized UIDs BEFORE reading any untrusted bytes.
+    if !state.config.allowed_uids.contains(&audit.peer.uid)
+        && !state.config.status_uids.contains(&audit.peer.uid)
+    {
+        audit.op = "unauthorized";
+        return Err(ConnError::denied(format!(
+            "peer uid {} is not authorized",
+            audit.peer.uid
+        )));
+    }
+
+    let (headers, body_len) = read_frame_header(stream, deadline).map_err(|e| {
+        let code = match e {
+            ProtoError::Timeout => ErrorCode::BackendTimeout,
+            _ => ErrorCode::InvalidRequest,
+        };
+        ConnError::err(code, e.to_string())
+    })?;
+
+    let req = validate_request_headers(&headers).map_err(|e| {
+        audit.op = "invalid";
+        ConnError::err(ErrorCode::InvalidRequest, e.to_string())
+    })?;
+
+    let op = req.op();
+    audit.op = op.as_str();
+
+    let authorized = match op {
+        Op::Status => state.config.status_uids.contains(&audit.peer.uid),
+        Op::ApkSign | Op::GpgDetachSign => state.config.allowed_uids.contains(&audit.peer.uid),
+    };
+    if !authorized {
+        return Err(ConnError::denied(format!(
+            "peer uid {} is not authorized for op {}",
+            audit.peer.uid,
+            op.as_str()
+        )));
+    }
+
+    // Operation-specific body size limit checked BEFORE reserving memory or reading body.
+    let op_max = op.max_body_len(state.config.max_gpg_payload_bytes);
+    if body_len > op_max || (op == Op::ApkSign && body_len != ADB_SIGN_V0_INPUT_LEN) {
+        let code = if op == Op::ApkSign {
+            ErrorCode::InvalidPayload
+        } else {
+            ErrorCode::InvalidRequest
+        };
+        return Err(ConnError::err(
+            code,
+            format!(
+                "body_len {body_len} invalid for op {} (max {op_max})",
+                op.as_str()
+            ),
+        ));
+    }
+
+    // Reserve aggregate in-flight payload memory budget BEFORE allocating body.
+    let mem_guard = try_reserve_budget(
+        &state.inflight_bytes,
+        body_len,
+        state.config.max_total_payload_bytes,
+    )
+    .ok_or_else(|| {
+        ConnError::err(
+            ErrorCode::Overloaded,
+            "aggregate payload memory budget exceeded",
+        )
+    })?;
+
+    // Read body + verify clean EOF BEFORE acquiring hardware lock.
+    let body = read_frame_body_and_eof(stream, body_len, op_max, deadline).map_err(|e| {
+        let code = match e {
+            ProtoError::Timeout => ErrorCode::BackendTimeout,
+            _ => ErrorCode::InvalidRequest,
+        };
+        ConnError::err(code, e.to_string())
+    })?;
+
+    audit.payload_sha256 = hex_encode(&Sha256::digest(&body));
+    Ok((req, body, mem_guard))
+}
+
+fn handle_apk_sign(
+    state: &ServerState,
+    key_id: [u8; 16],
+    key_id_hex: String,
+    body: &[u8],
+    deadline: Instant,
+    audit: &mut AuditCtx,
+) -> Result<ConnResponse, ConnError> {
+    audit.key_id = key_id_hex;
+    let entry = state
+        .apk_backends
+        .get(&key_id)
+        .ok_or_else(|| ConnError::err(ErrorCode::UnknownKey, "unknown apk key_id"))?;
+    if !entry.is_uid_allowed(audit.peer.uid) {
+        return Err(ConnError::denied(format!(
+            "peer uid {} is not authorized for requested key",
+            audit.peer.uid
+        )));
+    }
+    validate_apk_payload(body, &entry.key_id, &entry.allowed_schemas)
+        .map_err(|e| ConnError::err(ErrorCode::InvalidPayload, e.to_string()))?;
+
+    let res = if entry.backend.is_hardware() {
+        match state.hw_gate.acquire_until(state.queue_deadline(deadline)) {
+            Ok(_hw_guard) => {
+                let r = entry
+                    .backend
+                    .sign_apk(body, state.backend_deadline(deadline));
+                state.record_slot(Slot::Aut, &r);
+                r
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        entry
+            .backend
+            .sign_apk(body, state.backend_deadline(deadline))
+    };
+
+    let out = res.map_err(ConnError::backend)?;
+    Ok(ConnResponse {
+        headers: vec![("v".into(), "1".into()), ("ok".into(), "1".into())],
+        body: out.signature,
+    })
+}
+
+fn handle_gpg_sign(
+    state: &ServerState,
+    key_id_str: String,
+    comment: Option<&str>,
+    body: &[u8],
+    deadline: Instant,
+    audit: &mut AuditCtx,
+) -> Result<ConnResponse, ConnError> {
+    audit.key_id = key_id_str.clone();
+    let gpg_key = state
+        .config
+        .resolve_gpg_key(&key_id_str)
+        .ok_or_else(|| ConnError::err(ErrorCode::UnknownKey, "unknown gpg key_id"))?;
+    audit.key_id = gpg_key.pinned_subkey_fpr.clone();
+    if !gpg_key.is_uid_allowed(audit.peer.uid) {
+        return Err(ConnError::denied(format!(
+            "peer uid {} is not authorized for requested key",
+            audit.peer.uid
+        )));
+    }
+
+    let res = match state.hw_gate.acquire_until(state.queue_deadline(deadline)) {
+        Ok(_hw_guard) => {
+            let r = state.gpg_backend.detach_sign(
+                &gpg_key.pinned_subkey_fpr,
+                body,
+                comment,
+                state.backend_deadline(deadline),
+            );
+            state.record_slot(Slot::Sig, &r);
+            r
+        }
+        Err(e) => Err(e),
+    };
+
+    let out = res.map_err(ConnError::backend)?;
+    Ok(ConnResponse {
+        headers: vec![("v".into(), "1".into()), ("ok".into(), "1".into())],
+        body: out.signature,
+    })
+}
+
+fn handle_status(state: &ServerState, deadline: Instant) -> Result<ConnResponse, ConnError> {
+    let info = if state.config.uses_hardware() {
+        let _hw_guard = state
+            .hw_gate
+            .acquire_until(state.queue_deadline(deadline))
+            .map_err(ConnError::backend)?;
+        state
+            .card_inspector
+            .inspect(state.backend_deadline(deadline))
+    } else {
+        CardInfo::default()
+    };
+
+    let (aut, sig) = {
+        let mut t = state.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if state.config.uses_hardware() {
+            t.note_card_info(&info);
+        }
+        (t.slot(Slot::Aut), t.slot(Slot::Sig))
+    };
+
+    let card_present = if info.present { "1" } else { "0" };
+    let card_serial = info.serial.unwrap_or_else(|| "none".into());
+    let card_serial_matches = match info.serial_matches {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "na",
+    };
+    let pw1_retries = info
+        .pw1_retries
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let pw3_retries = info
+        .pw3_retries
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unknown".into());
+
+    let mut apk_ids: Vec<&str> = state
+        .apk_backends
+        .values()
+        .map(|k| k.key_id_hex.as_str())
+        .collect();
+    apk_ids.sort_unstable();
+    let apk_keys_str = apk_ids.join(",");
+
+    let mut gpg_ids: Vec<&str> = state
+        .config
+        .gpg_keys
+        .iter()
+        .map(|k| k.pinned_subkey_fpr.as_str())
+        .collect();
+    gpg_ids.sort_unstable();
+    let gpg_keys_str = gpg_ids.join(",");
+
+    Ok(ConnResponse {
+        headers: vec![
+            ("v".into(), "1".into()),
+            ("ok".into(), "1".into()),
+            ("card_present".into(), card_present.into()),
+            ("card_serial".into(), card_serial),
+            ("card_serial_matches".into(), card_serial_matches.into()),
+            ("pw1_retries".into(), pw1_retries),
+            ("pw3_retries".into(), pw3_retries),
+            ("aut_state".into(), aut.state.as_str().into()),
+            ("aut_last_ok_epoch".into(), aut.last_ok_epoch.to_string()),
+            ("sig_state".into(), sig.state.as_str().into()),
+            ("sig_last_ok_epoch".into(), sig.last_ok_epoch.to_string()),
+            ("apk_keys".into(), apk_keys_str),
+            ("gpg_keys".into(), gpg_keys_str),
+        ],
+        body: Vec::new(),
+    })
+}
+
 fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(state.config.request_timeout_secs);
@@ -645,529 +974,47 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
         }
     };
 
-    // Fail closed immediately on completely unauthorized UIDs BEFORE reading any untrusted bytes.
-    if !state.config.allowed_uids.contains(&peer.uid)
-        && !state.config.status_uids.contains(&peer.uid)
-    {
-        let _ = send_error(
-            &mut stream,
-            ErrorCode::InvalidRequest,
-            &format!("peer uid {} is not authorized", peer.uid),
-            deadline,
-        );
-        audit_log(
-            peer,
-            "unauthorized",
-            "-",
-            "-",
-            started,
-            "denied",
-            ErrorCode::InvalidRequest.as_str(),
-        );
-        return;
-    }
-
-    let (headers, body_len) = match read_frame_header(&mut stream, deadline) {
-        Ok(v) => v,
-        Err(e) => {
-            let code = match e {
-                ProtoError::Timeout => ErrorCode::BackendTimeout,
-                _ => ErrorCode::InvalidRequest,
-            };
-            let _ = send_error(&mut stream, code, &e.to_string(), deadline);
-            audit_log(peer, "unknown", "-", "-", started, "err", code.as_str());
-            return;
-        }
-    };
-
-    let op = match validate_request_headers(&headers) {
-        Ok(o) => o.to_string(),
-        Err(e) => {
-            let _ = send_error(
-                &mut stream,
-                ErrorCode::InvalidRequest,
-                &e.to_string(),
+    let mut audit = AuditCtx::new(peer, started);
+    let outcome = read_and_authorize_request(&state, &mut stream, deadline, &mut audit).and_then(
+        |(req, body, _mem_guard)| match req {
+            ParsedRequest::ApkSign { key_id, key_id_hex } => {
+                handle_apk_sign(&state, key_id, key_id_hex, &body, deadline, &mut audit)
+            }
+            ParsedRequest::GpgDetachSign { key_id, comment } => handle_gpg_sign(
+                &state,
+                key_id,
+                comment.as_deref(),
+                &body,
                 deadline,
-            );
-            audit_log(
-                peer,
-                "invalid",
-                "-",
-                "-",
-                started,
-                "err",
-                ErrorCode::InvalidRequest.as_str(),
-            );
-            return;
-        }
-    };
-
-    // Enforce UID authorization via SO_PEERCRED.
-    let authorized = if op == "status" {
-        state.config.status_uids.contains(&peer.uid)
-    } else {
-        state.config.allowed_uids.contains(&peer.uid)
-    };
-    if !authorized {
-        let _ = send_error(
-            &mut stream,
-            ErrorCode::InvalidRequest,
-            &format!("peer uid {} is not authorized for op {}", peer.uid, op),
-            deadline,
-        );
-        audit_log(
-            peer,
-            &op,
-            "-",
-            "-",
-            started,
-            "denied",
-            ErrorCode::InvalidRequest.as_str(),
-        );
-        return;
-    }
-
-    // Operation-specific body size limit checked BEFORE reserving memory or reading body.
-    let op_max = match op.as_str() {
-        "apk_sign" => ADB_SIGN_V0_INPUT_LEN,
-        "gpg_detach_sign" => state.config.max_gpg_payload_bytes,
-        "status" => 0,
-        _ => 0,
-    };
-    if body_len > op_max || (op == "apk_sign" && body_len != ADB_SIGN_V0_INPUT_LEN) {
-        let code = if op == "apk_sign" {
-            ErrorCode::InvalidPayload
-        } else {
-            ErrorCode::InvalidRequest
-        };
-        let _ = send_error(
-            &mut stream,
-            code,
-            &format!("body_len {body_len} invalid for op {op} (max {op_max})"),
-            deadline,
-        );
-        audit_log(peer, &op, "-", "-", started, "err", code.as_str());
-        return;
-    }
-
-    // Reserve aggregate in-flight payload memory budget BEFORE allocating body.
-    let Some(_mem_guard) = try_reserve_budget(
-        &state.inflight_bytes,
-        body_len,
-        state.config.max_total_payload_bytes,
-    ) else {
-        let _ = send_error(
-            &mut stream,
-            ErrorCode::Overloaded,
-            "aggregate payload memory budget exceeded",
-            deadline,
-        );
-        audit_log(
-            peer,
-            &op,
-            "-",
-            "-",
-            started,
-            "err",
-            ErrorCode::Overloaded.as_str(),
-        );
-        return;
-    };
-
-    // Read body + verify clean EOF BEFORE acquiring hardware lock.
-    let body = match read_frame_body_and_eof(&mut stream, body_len, op_max, deadline) {
-        Ok(b) => b,
-        Err(e) => {
-            let code = match e {
-                ProtoError::Timeout => ErrorCode::BackendTimeout,
-                _ => ErrorCode::InvalidRequest,
-            };
-            let _ = send_error(&mut stream, code, &e.to_string(), deadline);
-            audit_log(peer, &op, "-", "-", started, "err", code.as_str());
-            return;
-        }
-    };
-
-    let payload_sha256 = hex_encode(&Sha256::digest(&body));
-
-    match op.as_str() {
-        "apk_sign" => {
-            let Some(key_id_str) = headers.get("key_id") else {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::InvalidRequest,
-                    "apk_sign missing key_id",
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    "-",
-                    &payload_sha256,
-                    started,
-                    "err",
-                    ErrorCode::InvalidRequest.as_str(),
-                );
-                return;
-            };
-            let key_id = match decode_apk_key_id(key_id_str) {
-                Ok(id) => id,
-                Err(e) => {
-                    let _ = send_error(
-                        &mut stream,
-                        ErrorCode::InvalidRequest,
-                        &e.to_string(),
-                        deadline,
-                    );
-                    audit_log(
-                        peer,
-                        &op,
-                        key_id_str,
-                        &payload_sha256,
-                        started,
-                        "err",
-                        ErrorCode::InvalidRequest.as_str(),
-                    );
-                    return;
-                }
-            };
-            let Some(entry) = state.apk_backends.get(&key_id) else {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::UnknownKey,
-                    "unknown apk key_id",
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    key_id_str,
-                    &payload_sha256,
-                    started,
-                    "err",
-                    ErrorCode::UnknownKey.as_str(),
-                );
-                return;
-            };
-            if !entry.is_uid_allowed(peer.uid) {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::InvalidRequest,
-                    &format!("peer uid {} is not authorized for requested key", peer.uid),
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    key_id_str,
-                    &payload_sha256,
-                    started,
-                    "denied",
-                    ErrorCode::InvalidRequest.as_str(),
-                );
-                return;
-            }
-            if let Err(e) = validate_apk_payload(&body, &entry.key_id, &entry.allowed_schemas) {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::InvalidPayload,
-                    &e.to_string(),
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    key_id_str,
-                    &payload_sha256,
-                    started,
-                    "err",
-                    ErrorCode::InvalidPayload.as_str(),
-                );
-                return;
-            }
-
-            let queue_deadline =
-                deadline.min(Instant::now() + Duration::from_secs(state.config.queue_timeout_secs));
-            let res = if entry.backend.is_hardware() {
-                match state.hw_gate.acquire_until(queue_deadline) {
-                    Ok(_hw_guard) => {
-                        let backend_deadline = deadline.min(
-                            Instant::now() + Duration::from_secs(state.config.backend_timeout_secs),
-                        );
-                        let r = entry.backend.sign_apk(&body, backend_deadline);
-                        state.record_aut(&r);
-                        r
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                let backend_deadline = deadline
-                    .min(Instant::now() + Duration::from_secs(state.config.backend_timeout_secs));
-                entry.backend.sign_apk(&body, backend_deadline)
-            };
-
-            match res {
-                Ok(out) => {
-                    let _ = write_frame(
-                        &mut stream,
-                        &[("v", "1"), ("ok", "1")],
-                        &out.signature,
-                        deadline,
-                    );
-                    let _ = stream.shutdown(Shutdown::Write);
-                    audit_log(peer, &op, key_id_str, &payload_sha256, started, "ok", "ok");
-                }
-                Err(e) => {
-                    eprintln!(
-                        "openwrt-signer: backend error op={} key_id={} code={} detail={}",
-                        op,
-                        key_id_str,
-                        e.code.as_str(),
-                        e.message
-                    );
-                    let _ = send_error(&mut stream, e.code, e.code.client_message(), deadline);
-                    audit_log(
-                        peer,
-                        &op,
-                        key_id_str,
-                        &payload_sha256,
-                        started,
-                        "err",
-                        e.code.as_str(),
-                    );
-                }
-            }
-        }
-        "gpg_detach_sign" => {
-            let Some(key_id_str) = headers.get("key_id") else {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::InvalidRequest,
-                    "gpg_detach_sign missing key_id",
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    "-",
-                    &payload_sha256,
-                    started,
-                    "err",
-                    ErrorCode::InvalidRequest.as_str(),
-                );
-                return;
-            };
-            let comment = headers.get("comment").map(String::as_str);
-            let Some(gpg_key) = state.config.resolve_gpg_key(key_id_str) else {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::UnknownKey,
-                    "unknown gpg key_id",
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    key_id_str,
-                    &payload_sha256,
-                    started,
-                    "err",
-                    ErrorCode::UnknownKey.as_str(),
-                );
-                return;
-            };
-            if !gpg_key.is_uid_allowed(peer.uid) {
-                let _ = send_error(
-                    &mut stream,
-                    ErrorCode::InvalidRequest,
-                    &format!("peer uid {} is not authorized for requested key", peer.uid),
-                    deadline,
-                );
-                audit_log(
-                    peer,
-                    &op,
-                    &gpg_key.pinned_subkey_fpr,
-                    &payload_sha256,
-                    started,
-                    "denied",
-                    ErrorCode::InvalidRequest.as_str(),
-                );
-                return;
-            }
-
-            let queue_deadline =
-                deadline.min(Instant::now() + Duration::from_secs(state.config.queue_timeout_secs));
-            let res = match state.hw_gate.acquire_until(queue_deadline) {
-                Ok(_hw_guard) => {
-                    let backend_deadline = deadline.min(
-                        Instant::now() + Duration::from_secs(state.config.backend_timeout_secs),
-                    );
-                    let r = state.gpg_backend.detach_sign(
-                        &gpg_key.pinned_subkey_fpr,
-                        &body,
-                        comment,
-                        backend_deadline,
-                    );
-                    state.record_sig(&r);
-                    r
-                }
-                Err(e) => Err(e),
-            };
-
-            match res {
-                Ok(out) => {
-                    let _ = write_frame(
-                        &mut stream,
-                        &[("v", "1"), ("ok", "1")],
-                        &out.signature,
-                        deadline,
-                    );
-                    let _ = stream.shutdown(Shutdown::Write);
-                    audit_log(
-                        peer,
-                        &op,
-                        &gpg_key.pinned_subkey_fpr,
-                        &payload_sha256,
-                        started,
-                        "ok",
-                        "ok",
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "openwrt-signer: backend error op={} key_id={} code={} detail={}",
-                        op,
-                        gpg_key.pinned_subkey_fpr,
-                        e.code.as_str(),
-                        e.message
-                    );
-                    let _ = send_error(&mut stream, e.code, e.code.client_message(), deadline);
-                    audit_log(
-                        peer,
-                        &op,
-                        &gpg_key.pinned_subkey_fpr,
-                        &payload_sha256,
-                        started,
-                        "err",
-                        e.code.as_str(),
-                    );
-                }
-            }
-        }
-        "status" => {
-            let queue_deadline =
-                deadline.min(Instant::now() + Duration::from_secs(state.config.queue_timeout_secs));
-            let info = if state.config.uses_hardware() {
-                match state.hw_gate.acquire_until(queue_deadline) {
-                    Ok(_hw_guard) => {
-                        let inspect_deadline = deadline.min(
-                            Instant::now() + Duration::from_secs(state.config.backend_timeout_secs),
-                        );
-                        state.card_inspector.inspect(inspect_deadline)
-                    }
-                    Err(e) => {
-                        let _ = send_error(&mut stream, e.code, &e.message, deadline);
-                        audit_log(
-                            peer,
-                            &op,
-                            "-",
-                            &payload_sha256,
-                            started,
-                            "err",
-                            e.code.as_str(),
-                        );
-                        return;
-                    }
-                }
-            } else {
-                CardInfo::default()
-            };
-
-            let (aut_state, aut_epoch, sig_state, sig_epoch) = {
-                let mut t = state.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                if state.config.uses_hardware() {
-                    t.note_card_info(&info);
-                }
-                (
-                    t.aut_state().as_str().to_string(),
-                    t.aut_last_ok_epoch.to_string(),
-                    t.sig_state().as_str().to_string(),
-                    t.sig_last_ok_epoch.to_string(),
-                )
-            };
-
-            let card_present = if info.present { "1" } else { "0" };
-            let card_serial = info.serial.unwrap_or_else(|| "none".into());
-            let card_serial_matches = match info.serial_matches {
-                Some(true) => "1",
-                Some(false) => "0",
-                None => "na",
-            };
-            let pw1_retries = info
-                .pw1_retries
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unknown".into());
-            let pw3_retries = info
-                .pw3_retries
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unknown".into());
-
-            let mut apk_ids: Vec<&str> = state
-                .apk_backends
-                .values()
-                .map(|k| k.key_id_hex.as_str())
-                .collect();
-            apk_ids.sort_unstable();
-            let apk_keys_str = apk_ids.join(",");
-
-            let mut gpg_ids: Vec<&str> = state
-                .config
-                .gpg_keys
-                .iter()
-                .map(|k| k.pinned_subkey_fpr.as_str())
-                .collect();
-            gpg_ids.sort_unstable();
-            let gpg_keys_str = gpg_ids.join(",");
-
-            let _ = write_frame(
-                &mut stream,
-                &[
-                    ("v", "1"),
-                    ("ok", "1"),
-                    ("card_present", card_present),
-                    ("card_serial", &card_serial),
-                    ("card_serial_matches", card_serial_matches),
-                    ("pw1_retries", &pw1_retries),
-                    ("pw3_retries", &pw3_retries),
-                    ("aut_state", &aut_state),
-                    ("aut_last_ok_epoch", &aut_epoch),
-                    ("sig_state", &sig_state),
-                    ("sig_last_ok_epoch", &sig_epoch),
-                    ("apk_keys", &apk_keys_str),
-                    ("gpg_keys", &gpg_keys_str),
-                ],
-                b"",
-                deadline,
-            );
-            let _ = stream.shutdown(Shutdown::Write);
-            audit_log(peer, &op, "-", &payload_sha256, started, "ok", "ok");
-        }
-        _ => {}
-    }
-}
-
-fn audit_log(
-    peer: PeerCred,
-    op: &str,
-    key_id: &str,
-    payload_sha256: &str,
-    started: Instant,
-    result: &str,
-    code: &str,
-) {
-    let latency_ms = started.elapsed().as_millis();
-    eprintln!(
-        "audit peer_uid={} peer_gid={} peer_pid={} op={} key_id={} payload_sha256={} latency_ms={} result={} code={}",
-        peer.uid, peer.gid, peer.pid, op, key_id, payload_sha256, latency_ms, result, code
+                &mut audit,
+            ),
+            ParsedRequest::Status => handle_status(&state, deadline),
+        },
     );
+
+    match outcome {
+        Ok(resp) => {
+            let header_refs: Vec<(&str, &str)> = resp
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let _ = write_frame(&mut stream, &header_refs, &resp.body, deadline);
+            let _ = stream.shutdown(Shutdown::Write);
+            audit.log("ok", "ok");
+        }
+        Err(e) => {
+            if let Some(detail) = e.log_detail {
+                eprintln!(
+                    "openwrt-signer: backend error op={} key_id={} code={} detail={}",
+                    audit.op,
+                    audit.key_id,
+                    e.code.as_str(),
+                    detail
+                );
+            }
+            let _ = send_error(&mut stream, e.code, &e.client_msg, deadline);
+            audit.log(e.audit_result, e.code.as_str());
+        }
+    }
 }

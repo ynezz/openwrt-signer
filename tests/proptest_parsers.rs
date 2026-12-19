@@ -1,4 +1,6 @@
-use openwrt_signer::assuan::{escape_assuan_data, parse_chv_status, unescape_assuan_data};
+use openwrt_signer::assuan::{
+    escape_assuan_data, format_assuan_data_line_zeroizing, parse_chv_status, unescape_assuan_data,
+};
 use openwrt_signer::config::DaemonConfig;
 use openwrt_signer::crypto::{
     encode_minimal_der_ecdsa, parse_gcrypt_ecdsa_sexp, parse_strict_der_ecdsa,
@@ -172,7 +174,15 @@ proptest! {
         let escaped = escape_assuan_data(&raw);
         let mut roundtrip = Vec::new();
         unescape_assuan_data(escaped.as_bytes(), &mut roundtrip).unwrap();
-        prop_assert_eq!(roundtrip, raw);
+        prop_assert_eq!(&roundtrip, &raw);
+
+        // Also round-trip the exact production zeroizing D-line formatter.
+        let prod_line = format_assuan_data_line_zeroizing(&raw);
+        prop_assert!(prod_line.starts_with(b"D "));
+        prop_assert_eq!(prod_line.last().copied(), Some(b'\n'));
+        let mut prod_roundtrip = Vec::new();
+        unescape_assuan_data(&prod_line[2..prod_line.len() - 1], &mut prod_roundtrip).unwrap();
+        prop_assert_eq!(prod_roundtrip, raw);
 
         let _ = parse_chv_status(&chv);
     }
