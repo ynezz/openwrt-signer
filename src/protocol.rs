@@ -1,4 +1,4 @@
-use crate::crypto::{decode_apk_key_id, ADB_SIGN_V0_INPUT_LEN};
+use crate::crypto::{ADB_SIGN_V0_INPUT_LEN, decode_apk_key_id};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -320,7 +320,7 @@ fn write_all_deadline(
                 return Err(ProtoError::Io(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "write returned 0 bytes",
-                )))
+                )));
             }
             Ok(n) => offset += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -380,7 +380,7 @@ pub fn read_frame_body_and_eof(
             Ok(_) => {
                 return Err(ProtoError::InvalidFrame(
                     "unexpected trailing bytes after frame body".into(),
-                ))
+                ));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(ProtoError::from(e)),
@@ -419,7 +419,7 @@ pub fn validate_request_headers(
         _ => {
             return Err(ProtoError::InvalidFrame(
                 "missing or unsupported v=1".into(),
-            ))
+            ));
         }
     }
     let op_str = headers

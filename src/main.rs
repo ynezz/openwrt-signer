@@ -2,16 +2,16 @@
 
 use openwrt_signer::client;
 use openwrt_signer::config::DaemonConfig;
-use openwrt_signer::crypto::{apk_key_id_from_pubkey_pem, hex_encode, ADB_SIGN_V0_INPUT_LEN};
-use openwrt_signer::server::{install_shutdown_signal_handlers, serve, ServerState};
+use openwrt_signer::crypto::{ADB_SIGN_V0_INPUT_LEN, apk_key_id_from_pubkey_pem, hex_encode};
+use openwrt_signer::server::{ServerState, install_shutdown_signal_handlers, serve};
 use openwrt_signer::unlock::{prompt_pin_tty, read_pin_from_fd, run_unlock};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 // Container clients see the host daemon's `/run/locksmith/signer/signer.sock` bind-mounted
@@ -105,6 +105,7 @@ impl ClientOpts {
 
 /// Disable core dumps and ptrace attachment by same-UID processes before handling PINs or keys.
 fn harden_process_memory() -> Result<(), String> {
+    // SAFETY: `PR_SET_DUMPABLE` with value `0` takes no pointers and is always safe on Linux.
     let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     if rc != 0 {
         return Err(format!(
@@ -116,6 +117,7 @@ fn harden_process_memory() -> Result<(), String> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `no_core` is an initialized `libc::rlimit` valid for the duration of `setrlimit`.
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
         return Err(format!(
             "setrlimit(RLIMIT_CORE, 0) failed: {}",
@@ -188,6 +190,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     harden_process_memory()?;
     let cfg = DaemonConfig::from_file(&config_path).map_err(|e| e.to_string())?;
     // Ensure the listening Unix socket is created atomically with mode 0600.
+    // SAFETY: `umask` is thread-safe/process-wide and takes a plain mode bitmask.
     unsafe {
         libc::umask(0o177);
     }

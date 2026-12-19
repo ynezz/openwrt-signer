@@ -2,13 +2,13 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=OPENWRT_SIGNER_GIT_SHA");
-    let head_path = std::path::Path::new("../.git/HEAD");
+    let head_path = std::path::Path::new(".git/HEAD");
     if head_path.exists() {
-        println!("cargo:rerun-if-changed=../.git/HEAD");
-        if let Ok(head) = std::fs::read_to_string(head_path) {
-            if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
-                println!("cargo:rerun-if-changed=../.git/{ref_path}");
-            }
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(head) = std::fs::read_to_string(head_path)
+            && let Some(ref_path) = head.trim().strip_prefix("ref: ")
+        {
+            println!("cargo:rerun-if-changed=.git/{ref_path}");
         }
     }
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".into());

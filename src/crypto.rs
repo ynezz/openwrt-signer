@@ -1,7 +1,7 @@
+use p256::SecretKey;
 use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use p256::SecretKey;
 use sha2::{Digest, Sha512};
 use std::fmt;
 
@@ -245,7 +245,7 @@ pub fn parse_gcrypt_ecdsa_sexp(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Crypt
             _ => {
                 return Err(CryptoError::InvalidSexp(
                     "unexpected or duplicate scalar label".into(),
-                ))
+                ));
             }
         }
     }
@@ -425,7 +425,7 @@ pub fn hex_decode_lower(s: &str) -> Result<Vec<u8>, CryptoError> {
             _ => {
                 return Err(CryptoError::InvalidPayload(
                     "non-lowercase-hex character".into(),
-                ))
+                ));
             }
         };
         let lo = match pair[1] {
@@ -434,7 +434,7 @@ pub fn hex_decode_lower(s: &str) -> Result<Vec<u8>, CryptoError> {
             _ => {
                 return Err(CryptoError::InvalidPayload(
                     "non-lowercase-hex character".into(),
-                ))
+                ));
             }
         };
         out.push((hi << 4) | lo);

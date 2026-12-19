@@ -1,16 +1,21 @@
+mod common;
+
+use common::{
+    CannedGpgBackend, DummyCardInspector, TempDir, base_config, current_uid, make_adb_payload,
+    retry_on_etxtbsy, spawn_server, write_executable_script,
+};
 use openwrt_signer::assuan::escape_assuan_data;
 use openwrt_signer::backend::{
-    ApkBackend, BackendError, CardInfo, CardInspector, GpgAgentP256Backend, GpgBackend,
-    GpgCliBackend, SignOutput,
+    ApkBackend, BackendError, GpgAgentP256Backend, GpgBackend, GpgCliBackend, SignOutput,
 };
 use openwrt_signer::client;
 use openwrt_signer::config::{ApkKeyBackendConfig, ApkKeyConfig, DaemonConfig, GpgKeyConfig};
 use openwrt_signer::crypto::{
-    apk_key_id_from_verifying_key, hex_encode, sign_local_p256_sha512_der, verify_der_p256_sha512,
-    ADB_SCHEMA_INDEX, ADB_SCHEMA_PACKAGE, APK_DIGEST_SHA512,
+    ADB_SCHEMA_INDEX, ADB_SCHEMA_PACKAGE, apk_key_id_from_verifying_key, hex_encode,
+    sign_local_p256_sha512_der, verify_der_p256_sha512,
 };
 use openwrt_signer::protocol::ErrorCode;
-use openwrt_signer::server::{bind_socket_safely, serve_on_listener, ApkKeyEntry, ServerState};
+use openwrt_signer::server::{ApkKeyEntry, ServerState, bind_socket_safely};
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::EncodePrivateKey;
 use std::collections::HashMap;
@@ -21,83 +26,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let base = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let uniq = format!(
-            "{}-{}-{}",
-            prefix,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let p = base.join(uniq);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_adb_payload(schema: u32, key_id: &[u8; 16], fill: u8) -> Vec<u8> {
-    let mut payload = vec![0u8; 86];
-    payload[0..4].copy_from_slice(&schema.to_le_bytes());
-    payload[4] = 0;
-    payload[5] = APK_DIGEST_SHA512;
-    payload[6..22].copy_from_slice(key_id);
-    payload[22..86].fill(fill);
-    payload
-}
-
-fn current_uid() -> u32 {
-    unsafe { libc::geteuid() }
-}
-
-fn base_config(sock: PathBuf, agent_sock: PathBuf, gnupghome: PathBuf) -> DaemonConfig {
-    let uid = current_uid();
-    DaemonConfig {
-        socket_path: sock,
-        allowed_uids: vec![uid],
-        status_uids: vec![uid, 0],
-        gpg_agent_socket: agent_sock,
-        gnupghome,
-        gpg_bin: PathBuf::from("gpg"),
-        expected_card_serial: Some("D276000124010304000FA25E4D140000".into()),
-        max_connections: 16,
-        max_total_payload_bytes: 64 * 1024 * 1024,
-        max_gpg_payload_bytes: 16 * 1024 * 1024,
-        request_timeout_secs: 5,
-        queue_timeout_secs: 2,
-        backend_timeout_secs: 2,
-        apk_keys: vec![],
-        gpg_keys: vec![],
-    }
-}
-
-fn spawn_server(state: Arc<ServerState>) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
-    let listener = bind_socket_safely(&state.config.socket_path).unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sh = Arc::clone(&shutdown);
-    let handle = thread::spawn(move || {
-        let _ = serve_on_listener(listener, state, sh, false);
-    });
-    (shutdown, handle)
-}
 
 #[test]
 fn local_pem_end_to_end_and_policy_rejection() {
@@ -212,6 +143,7 @@ struct MockAssuanMode {
     serial: String,
     agent_pid: AtomicUsize,
     stall_ms: AtomicUsize,
+    stall_entered_tx: Mutex<Option<mpsc::SyncSender<()>>>,
     locked: AtomicBool,
     drop_after_pksign: AtomicBool,
     partial_line_on_pksign: AtomicBool,
@@ -292,6 +224,9 @@ fn handle_mock_assuan(stream: UnixStream, mode: Arc<MockAssuanMode>) {
             }
             let stall = mode.stall_ms.load(Ordering::SeqCst);
             if stall > 0 {
+                if let Some(tx) = mode.stall_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
                 thread::sleep(Duration::from_millis(stall as u64));
             }
             if mode.locked.load(Ordering::SeqCst) {
@@ -329,6 +264,7 @@ fn stalled_assuan_times_out_and_recovers_and_never_retries_pin() {
         serial: "D276000124010304000FA25E4D140000".into(),
         agent_pid: AtomicUsize::new(1001),
         stall_ms: AtomicUsize::new(0),
+        stall_entered_tx: Mutex::new(None),
         locked: AtomicBool::new(true),
         drop_after_pksign: AtomicBool::new(false),
         partial_line_on_pksign: AtomicBool::new(false),
@@ -382,13 +318,17 @@ fn stalled_assuan_times_out_and_recovers_and_never_retries_pin() {
     // 3. Deliberate stall: first request hits backend_timeout (2s); concurrent waiter hits overloaded (1s)
     mode.locked.store(false, Ordering::SeqCst);
     mode.stall_ms.store(3000, Ordering::SeqCst);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    *mode.stall_entered_tx.lock().unwrap() = Some(entered_tx);
     let sock2 = sock.clone();
     let kid2 = key_id_hex.clone();
     let p2 = payload.clone();
     let t1 = thread::spawn(move || {
         client::sign_apk(&sock2, "sha512", &kid2, &p2, Duration::from_secs(5))
     });
-    thread::sleep(Duration::from_millis(150));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first request should enter stalled PKSIGN while holding hardware gate");
     let err2 = client::sign_apk(
         &sock,
         "sha512",
@@ -487,6 +427,7 @@ fn serial_mismatch_aborts_before_pksign() {
         serial: "D276000124010304000FDEADBEEF0000".into(),
         agent_pid: AtomicUsize::new(1001),
         stall_ms: AtomicUsize::new(0),
+        stall_entered_tx: Mutex::new(None),
         locked: AtomicBool::new(false),
         drop_after_pksign: AtomicBool::new(false),
         partial_line_on_pksign: AtomicBool::new(false),
@@ -519,15 +460,13 @@ fn stalled_gpg_subprocess_is_terminated_and_reaped_and_recovers() {
     let flag_file = dir.path().join("stall.flag");
     fs::write(&flag_file, "1").unwrap();
     let fake_gpg = dir.path().join("fake-gpg.sh");
-    fs::write(
+    write_executable_script(
         &fake_gpg,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ -f '{}' ]; then\n  sleep 30\n  exit 0\nfi\ncat >/dev/null\nprintf '%s\\n\\n%s\\n%s\\n' '-----BEGIN PGP SIGNATURE-----' 'fake' '-----END PGP SIGNATURE-----'\n",
             flag_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let backend = GpgCliBackend {
         gpg_bin: fake_gpg,
@@ -537,27 +476,29 @@ fn stalled_gpg_subprocess_is_terminated_and_reaped_and_recovers() {
     };
 
     let t0 = Instant::now();
-    let err = backend
-        .detach_sign(
+    let err = retry_on_etxtbsy(|| {
+        backend.detach_sign(
             "0123456789ABCDEF0123456789ABCDEF01234567",
             b"hello",
             Some("test comment"),
             Instant::now() + Duration::from_millis(400),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BackendTimeout);
     assert!(t0.elapsed() < Duration::from_secs(3));
 
     // Remove stall flag -> recovers immediately
     fs::remove_file(&flag_file).unwrap();
-    let sig = backend
-        .detach_sign(
+    let sig = retry_on_etxtbsy(|| {
+        backend.detach_sign(
             "0123456789ABCDEF0123456789ABCDEF01234567",
             b"hello",
             Some("test comment"),
             Instant::now() + Duration::from_secs(3),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert!(sig.signature.starts_with(b"-----BEGIN PGP SIGNATURE-----"));
 }
 
@@ -732,38 +673,13 @@ fn stale_socket_cleaned_up_and_active_socket_refused() {
     // Explicitly shut down the listening socket before dropping so any parallel test thread
     // mid-fork() cannot briefly keep the socket accepting connections (B6).
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `live` is an open listening socket fd owned by this test.
     unsafe {
         libc::shutdown(live.as_raw_fd(), libc::SHUT_RDWR);
     }
     drop(live);
     assert!(sock.exists());
     let _rebound = bind_socket_safely(&sock).unwrap();
-}
-
-struct DummyCardInspector;
-impl CardInspector for DummyCardInspector {
-    fn inspect(&self, _deadline: Instant) -> CardInfo {
-        CardInfo::default()
-    }
-}
-
-struct DummyGpgBackend;
-impl GpgBackend for DummyGpgBackend {
-    fn detach_sign(
-        &self,
-        _pinned_subkey_fpr: &str,
-        _payload: &[u8],
-        _comment: Option<&str>,
-        _deadline: Instant,
-    ) -> Result<SignOutput, BackendError> {
-        thread::sleep(Duration::from_millis(20));
-        Ok(SignOutput {
-            signature: b"-----BEGIN PGP SIGNATURE-----\n\nok\n-----END PGP SIGNATURE-----\n"
-                .to_vec(),
-            agent_pid: None,
-            card_serial: None,
-        })
-    }
 }
 
 #[test]
@@ -819,7 +735,7 @@ fn mixed_concurrent_apk_and_gpg_traffic() {
     let state = Arc::new(ServerState::with_backends(
         cfg,
         apk_map,
-        Box::new(DummyGpgBackend),
+        Box::new(CannedGpgBackend::delayed(Duration::from_millis(20))),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, srv_h) = spawn_server(state);
@@ -943,12 +859,10 @@ fn gpg_descendant_holding_stdout_pipe_after_parent_exit_is_cleaned_up() {
     let dir = TempDir::new("signer-gpg-grandchild");
     let fake_gpg = dir.path().join("fake-gpg-descendant.sh");
     // Direct child spawns a sleeping grandchild that inherits stdout, then exits immediately.
-    fs::write(
+    write_executable_script(
         &fake_gpg,
         "#!/bin/sh\ncat >/dev/null\n(sleep 30) &\nprintf '%s\\n\\n%s\\n%s\\n' '-----BEGIN PGP SIGNATURE-----' 'ok' '-----END PGP SIGNATURE-----'\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let backend = GpgCliBackend {
         gpg_bin: fake_gpg,
@@ -958,14 +872,15 @@ fn gpg_descendant_holding_stdout_pipe_after_parent_exit_is_cleaned_up() {
     };
 
     let t0 = Instant::now();
-    let sig = backend
-        .detach_sign(
+    let sig = retry_on_etxtbsy(|| {
+        backend.detach_sign(
             "0123456789ABCDEF0123456789ABCDEF01234567",
             b"hello",
             None,
             Instant::now() + Duration::from_secs(3),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert!(sig.signature.starts_with(b"-----BEGIN PGP SIGNATURE-----"));
     assert!(
         t0.elapsed() < Duration::from_secs(2),
@@ -987,6 +902,7 @@ fn agent_restart_invalidates_slot_state_without_prior_status_query() {
         serial: "D276000124010304000FA25E4D140000".into(),
         agent_pid: AtomicUsize::new(4001),
         stall_ms: AtomicUsize::new(0),
+        stall_entered_tx: Mutex::new(None),
         locked: AtomicBool::new(false),
         drop_after_pksign: AtomicBool::new(false),
         partial_line_on_pksign: AtomicBool::new(false),
@@ -1119,7 +1035,7 @@ fn bind_socket_refuses_regular_file_and_symlink_and_shutdown_unlinks_socket() {
     let state = Arc::new(ServerState::with_backends(
         cfg,
         HashMap::new(),
-        Box::new(DummyGpgBackend),
+        Box::new(CannedGpgBackend::delayed(Duration::ZERO)),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, handle) = spawn_server(state);
@@ -1205,7 +1121,7 @@ fn per_key_allowed_uids_and_redacted_backend_errors() {
     let state = Arc::new(ServerState::with_backends(
         cfg,
         apk_map,
-        Box::new(DummyGpgBackend),
+        Box::new(CannedGpgBackend::delayed(Duration::ZERO)),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, handle) = spawn_server(state);

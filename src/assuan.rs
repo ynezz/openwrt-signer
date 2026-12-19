@@ -128,6 +128,7 @@ fn connect_unix_deadline(socket_path: &Path, deadline: Instant) -> Result<UnixSt
         return Err(AssuanError::Timeout);
     }
     let path_bytes = socket_path.as_os_str().as_bytes();
+    // SAFETY: `libc::sockaddr_un` is a C POD struct valid when zero-initialized.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let max_path = addr.sun_path.len() - 1;
@@ -141,6 +142,7 @@ fn connect_unix_deadline(socket_path: &Path, deadline: Instant) -> Result<UnixSt
         addr.sun_path[i] = b as libc::c_char;
     }
 
+    // SAFETY: `socket` creates a new non-blocking CLOEXEC Unix stream fd with no pointer args.
     let fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -152,10 +154,12 @@ fn connect_unix_deadline(socket_path: &Path, deadline: Instant) -> Result<UnixSt
         return Err(map_io_err(io::Error::last_os_error()));
     }
     // Wrap immediately in UnixStream so fd is closed on every error path.
+    // SAFETY: `fd` was just returned as a valid owned socket fd by `libc::socket`.
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
 
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
+    // SAFETY: `addr` is an initialized `sockaddr_un` of length `addr_len` and `fd` is owned by `stream`.
     let rc = unsafe {
         libc::connect(
             fd,
@@ -183,6 +187,7 @@ fn connect_unix_deadline(socket_path: &Path, deadline: Instant) -> Result<UnixSt
                 events: libc::POLLOUT,
                 revents: 0,
             };
+            // SAFETY: `pfd` is a valid mutable `pollfd` array of length 1 for the duration of `poll`.
             let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
             if pr < 0 {
                 let pe = io::Error::last_os_error();
@@ -196,6 +201,7 @@ fn connect_unix_deadline(socket_path: &Path, deadline: Instant) -> Result<UnixSt
             }
             let mut so_err: libc::c_int = 0;
             let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `so_err` and `so_len` are valid initialized pointers matching `SO_ERROR`'s `c_int` layout.
             if unsafe {
                 libc::getsockopt(
                     fd,
@@ -274,7 +280,7 @@ impl AssuanClient {
                 Ok(0) => {
                     return Err(AssuanError::Unavailable(
                         "gpg-agent closed connection during write".into(),
-                    ))
+                    ));
                 }
                 Ok(n) => offset += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -312,7 +318,7 @@ impl AssuanClient {
                 Ok(0) => {
                     return Err(AssuanError::Unavailable(
                         "gpg-agent closed connection".into(),
-                    ))
+                    ));
                 }
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
@@ -433,10 +439,10 @@ impl AssuanClient {
     pub fn chv_status(&mut self) -> Result<(u32, u32, u32), AssuanError> {
         let resp = self.command("SCD GETATTR CHV-STATUS", None)?;
         for s in &resp.statuses {
-            if let Some(rest) = s.strip_prefix("CHV-STATUS ") {
-                if let Some(parsed) = parse_chv_status(rest) {
-                    return Ok(parsed);
-                }
+            if let Some(rest) = s.strip_prefix("CHV-STATUS ")
+                && let Some(parsed) = parse_chv_status(rest)
+            {
+                return Ok(parsed);
             }
         }
         Err(AssuanError::Protocol(

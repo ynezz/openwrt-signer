@@ -1,14 +1,17 @@
-use openwrt_signer::backend::{
-    ApkBackend, BackendError, CardInfo, CardInspector, GpgBackend, SignOutput,
+mod common;
+
+use common::{
+    CannedGpgBackend, DummyCardInspector, TempDir, current_uid, make_adb_payload, spawn_server,
 };
+use openwrt_signer::backend::{ApkBackend, BackendError, SignOutput};
 use openwrt_signer::client;
 use openwrt_signer::config::{DaemonConfig, GpgKeyConfig};
 use openwrt_signer::crypto::{
-    apk_key_id_from_verifying_key, hex_encode, sign_local_p256_sha512_der, verify_der_p256_sha512,
-    ADB_SCHEMA_INDEX, ADB_SCHEMA_INSTALLED_DB, ADB_SCHEMA_PACKAGE, APK_DIGEST_SHA512,
+    ADB_SCHEMA_INDEX, ADB_SCHEMA_INSTALLED_DB, ADB_SCHEMA_PACKAGE, apk_key_id_from_verifying_key,
+    hex_encode, sign_local_p256_sha512_der, verify_der_p256_sha512,
 };
-use openwrt_signer::protocol::{read_frame_header, write_frame, ErrorCode, MAX_HEADER_LEN};
-use openwrt_signer::server::{bind_socket_safely, serve_on_listener, ApkKeyEntry, ServerState};
+use openwrt_signer::protocol::{ErrorCode, MAX_HEADER_LEN, read_frame_header, write_frame};
+use openwrt_signer::server::{ApkKeyEntry, ServerState};
 use p256::ecdsa::SigningKey;
 use std::collections::HashMap;
 use std::fs;
@@ -16,55 +19,12 @@ use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let base = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let uniq = format!(
-            "{}-{}-{}",
-            prefix,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let p = base.join(uniq);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn current_uid() -> u32 {
-    unsafe { libc::geteuid() }
-}
-
-fn make_adb_payload(schema: u32, key_id: &[u8; 16], fill: u8) -> Vec<u8> {
-    let mut payload = vec![0u8; 86];
-    payload[0..4].copy_from_slice(&schema.to_le_bytes());
-    payload[4] = 0;
-    payload[5] = APK_DIGEST_SHA512;
-    payload[6..22].copy_from_slice(key_id);
-    payload[22..86].fill(fill);
-    payload
-}
 
 struct CountingApkBackend {
     sk: SigningKey,
@@ -86,45 +46,6 @@ impl ApkBackend for CountingApkBackend {
     fn is_hardware(&self) -> bool {
         false
     }
-}
-
-struct CountingGpgBackend {
-    calls: Arc<AtomicUsize>,
-}
-
-impl GpgBackend for CountingGpgBackend {
-    fn detach_sign(
-        &self,
-        _pinned_subkey_fpr: &str,
-        _payload: &[u8],
-        _comment: Option<&str>,
-        _deadline: Instant,
-    ) -> Result<SignOutput, BackendError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SignOutput {
-            signature: b"-----BEGIN PGP SIGNATURE-----\n\nok\n-----END PGP SIGNATURE-----\n"
-                .to_vec(),
-            agent_pid: None,
-            card_serial: None,
-        })
-    }
-}
-
-struct DummyCardInspector;
-impl CardInspector for DummyCardInspector {
-    fn inspect(&self, _deadline: Instant) -> CardInfo {
-        CardInfo::default()
-    }
-}
-
-fn spawn_server(state: Arc<ServerState>) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
-    let listener = bind_socket_safely(&state.config.socket_path).unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sh = Arc::clone(&shutdown);
-    let handle = thread::spawn(move || {
-        let _ = serve_on_listener(listener, state, sh, false);
-    });
-    (shutdown, handle)
 }
 
 fn raw_frame(headers: &[u8], body_len: u32, body: &[u8], trailing: &[u8]) -> Vec<u8> {
@@ -162,23 +83,17 @@ fn unauthorized_uid_is_rejected_before_reading_any_frame_bytes() {
         status_uids: vec![999_999],
         gpg_agent_socket: dir.path().join("unused"),
         gnupghome: dir.path().to_path_buf(),
-        gpg_bin: PathBuf::from("gpg"),
-        expected_card_serial: None,
-        max_connections: 16,
         max_total_payload_bytes: 1024 * 1024,
         max_gpg_payload_bytes: 64 * 1024,
         request_timeout_secs: 10,
         queue_timeout_secs: 2,
         backend_timeout_secs: 2,
-        apk_keys: vec![],
-        gpg_keys: vec![],
+        ..DaemonConfig::default()
     };
     let state = Arc::new(ServerState::with_backends(
         cfg,
         HashMap::new(),
-        Box::new(CountingGpgBackend {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
+        Box::new(CannedGpgBackend::counting(Arc::new(AtomicUsize::new(0)))),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, srv_h) = spawn_server(Arc::clone(&state));
@@ -199,10 +114,11 @@ fn unauthorized_uid_is_rejected_before_reading_any_frame_bytes() {
         Some("invalid_request")
     );
     assert_eq!(blen, 0);
-    assert!(hdrs
-        .get("error")
-        .map(|s| s.contains("not authorized"))
-        .unwrap_or(false));
+    assert!(
+        hdrs.get("error")
+            .map(|s| s.contains("not authorized"))
+            .unwrap_or(false)
+    );
 
     drop(stream);
     shutdown.store(true, Ordering::Relaxed);
@@ -241,28 +157,23 @@ fn status_only_uid_cannot_invoke_signing_operations() {
         status_uids: vec![current_uid()],
         gpg_agent_socket: dir.path().join("unused"),
         gnupghome: dir.path().to_path_buf(),
-        gpg_bin: PathBuf::from("gpg"),
-        expected_card_serial: None,
-        max_connections: 16,
         max_total_payload_bytes: 1024 * 1024,
         max_gpg_payload_bytes: 64 * 1024,
         request_timeout_secs: 5,
         queue_timeout_secs: 2,
         backend_timeout_secs: 2,
-        apk_keys: vec![],
         gpg_keys: vec![GpgKeyConfig {
             name: "sig".into(),
             aliases: vec!["0x1D53D1877742E911".into()],
             pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
             allowed_uids: None,
         }],
+        ..DaemonConfig::default()
     };
     let state = Arc::new(ServerState::with_backends(
         cfg,
         apk_map,
-        Box::new(CountingGpgBackend {
-            calls: Arc::clone(&gpg_calls),
-        }),
+        Box::new(CannedGpgBackend::counting(Arc::clone(&gpg_calls))),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, srv_h) = spawn_server(state);
@@ -332,28 +243,23 @@ fn raw_socket_malformed_frames_and_policy_bypasses_never_invoke_backends_or_leak
         status_uids: vec![current_uid()],
         gpg_agent_socket: dir.path().join("unused"),
         gnupghome: dir.path().to_path_buf(),
-        gpg_bin: PathBuf::from("gpg"),
-        expected_card_serial: None,
-        max_connections: 16,
         max_total_payload_bytes: 1024 * 1024,
         max_gpg_payload_bytes: 64 * 1024,
         request_timeout_secs: 5,
         queue_timeout_secs: 2,
         backend_timeout_secs: 2,
-        apk_keys: vec![],
         gpg_keys: vec![GpgKeyConfig {
             name: "sig".into(),
             aliases: vec!["0x1D53D1877742E911".into()],
             pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
             allowed_uids: None,
         }],
+        ..DaemonConfig::default()
     };
     let state = Arc::new(ServerState::with_backends(
         cfg,
         apk_map,
-        Box::new(CountingGpgBackend {
-            calls: Arc::clone(&gpg_calls),
-        }),
+        Box::new(CannedGpgBackend::counting(Arc::clone(&gpg_calls))),
         Box::new(DummyCardInspector),
     ));
     let (shutdown, srv_h) = spawn_server(Arc::clone(&state));
@@ -615,21 +521,18 @@ fn gpg_hostile_comments_cannot_inject_cli_options_or_files() {
         status_uids: vec![current_uid()],
         gpg_agent_socket: gnupghome.join("S.gpg-agent"),
         gnupghome: gnupghome.clone(),
-        gpg_bin: PathBuf::from("gpg"),
-        expected_card_serial: None,
-        max_connections: 16,
         max_total_payload_bytes: 1024 * 1024,
         max_gpg_payload_bytes: 64 * 1024,
         request_timeout_secs: 5,
         queue_timeout_secs: 2,
         backend_timeout_secs: 5,
-        apk_keys: vec![],
         gpg_keys: vec![GpgKeyConfig {
             name: "adv".into(),
             aliases: vec![fpr.clone()],
             pinned_subkey_fpr: fpr.clone(),
             allowed_uids: None,
         }],
+        ..DaemonConfig::default()
     };
     let state = Arc::new(ServerState::from_config(cfg));
     let (shutdown, srv_h) = spawn_server(state);
@@ -674,18 +577,20 @@ fn gpg_hostile_comments_cannot_inject_cli_options_or_files() {
     // Control characters in comment must be rejected at wire layer
     let mut stream = UnixStream::connect(&sock).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    assert!(write_frame(
-        &mut stream,
-        &[
-            ("v", "1"),
-            ("op", "gpg_detach_sign"),
-            ("key_id", &fpr),
-            ("comment", "bad\ncomment"),
-        ],
-        msg,
-        deadline,
-    )
-    .is_err());
+    assert!(
+        write_frame(
+            &mut stream,
+            &[
+                ("v", "1"),
+                ("op", "gpg_detach_sign"),
+                ("key_id", &fpr),
+                ("comment", "bad\ncomment"),
+            ],
+            msg,
+            deadline,
+        )
+        .is_err()
+    );
 
     shutdown.store(true, Ordering::Relaxed);
     srv_h.join().unwrap();

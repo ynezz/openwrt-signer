@@ -1,6 +1,6 @@
 use crate::crypto::{
-    apk_key_id_from_pubkey_pem, decode_apk_key_id, hex_encode, parse_p256_private_key_pem,
-    parse_schema, ADB_SCHEMA_INDEX,
+    ADB_SCHEMA_INDEX, apk_key_id_from_pubkey_pem, decode_apk_key_id, hex_encode,
+    parse_p256_private_key_pem, parse_schema,
 };
 use crate::protocol::is_valid_gpg_key_id;
 use p256::ecdsa::{SigningKey, VerifyingKey};
@@ -78,6 +78,7 @@ pub struct DaemonConfig {
 
 impl Default for DaemonConfig {
     fn default() -> Self {
+        // SAFETY: `geteuid` has no preconditions and never fails.
         let euid = unsafe { libc::geteuid() };
         let mut status_uids = vec![euid];
         if euid != 0 {
@@ -164,6 +165,7 @@ fn parse_daemon_section(daemon: &BTreeMap<String, String>) -> Result<DaemonConfi
         .get("socket_path")
         .map(PathBuf::from)
         .unwrap_or(defaults.socket_path);
+    // SAFETY: `geteuid` has no preconditions and never fails.
     let current_uid = unsafe { libc::geteuid() };
     let allowed_uids = match daemon.get("allowed_uids") {
         Some(v) => parse_uid_list(v)?,
@@ -327,7 +329,7 @@ fn parse_apk_key_section(
         other => {
             return Err(ConfigError(format!(
                 "[{sec_name}] unknown backend '{other}'"
-            )))
+            )));
         }
     };
 
@@ -483,6 +485,7 @@ fn validate_file_security(
             path.display()
         )));
     }
+    // SAFETY: `geteuid` has no preconditions and never fails.
     let euid = unsafe { libc::geteuid() };
     let owner = meta.uid();
     if owner != 0 && owner != euid {

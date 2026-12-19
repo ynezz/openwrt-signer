@@ -8,19 +8,21 @@
 //! Safety: ALWAYS verifies `SCD SERIALNO == D276000124010304000FA25E4D140000` so the user's
 //! personal YubiKey is never touched.
 
+mod common;
+
+use common::{TempDir, current_uid, make_adb_payload, spawn_server};
 use openwrt_signer::client;
 use openwrt_signer::config::DaemonConfig;
 use openwrt_signer::crypto::{
-    apk_key_id_from_pubkey_pem, hex_encode, verify_der_p256_sha512, ADB_SCHEMA_INDEX,
-    APK_DIGEST_SHA512,
+    ADB_SCHEMA_INDEX, apk_key_id_from_pubkey_pem, hex_encode, verify_der_p256_sha512,
 };
-use openwrt_signer::server::{bind_socket_safely, serve_on_listener, ServerState};
+use openwrt_signer::server::ServerState;
 use openwrt_signer::unlock::run_unlock;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -46,13 +48,6 @@ fn has_active_nk3_reader_pin(scd_conf: &str) -> bool {
         })
         .collect();
     active.len() == 1 && active[0].contains("Nitrokey Nitrokey 3")
-}
-
-struct ScratchDir(PathBuf);
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn env_gpg_bin() -> PathBuf {
@@ -90,16 +85,6 @@ fn detect_sig_subkey_fpr(gpg_bin: &Path, gnupghome: &Path) -> (String, String) {
     let primary = fprs[0].clone();
     let subkey = fprs.get(1).cloned().unwrap_or_else(|| primary.clone());
     (primary, subkey)
-}
-
-fn make_adb_payload(key_id: &[u8; 16], fill: u8) -> Vec<u8> {
-    let mut payload = vec![0u8; 86];
-    payload[0..4].copy_from_slice(&ADB_SCHEMA_INDEX.to_le_bytes());
-    payload[4] = 0;
-    payload[5] = APK_DIGEST_SHA512;
-    payload[6..22].copy_from_slice(key_id);
-    payload[22..86].fill(fill);
-    payload
 }
 
 #[test]
@@ -140,14 +125,8 @@ fn live_nk3_full_lifecycle_unlock_apk_gpg_concurrent_and_restart() {
     let (primary_fpr, sig_subkey_fpr) = detect_sig_subkey_fpr(&gpg_bin, &gnupghome);
     let alias = format!("0x{}", &primary_fpr[primary_fpr.len() - 16..]);
 
-    let sock_dir_guard = ScratchDir(
-        std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("nk3-live-test-{}", std::process::id())),
-    );
-    let sock_dir = &sock_dir_guard.0;
-    fs::create_dir_all(sock_dir).unwrap();
+    let sock_dir_guard = TempDir::new("nk3-live-test");
+    let sock_dir = sock_dir_guard.path();
     let sock = sock_dir.join("signer.sock");
     let sock_out = Command::new(&gpgconf_bin)
         .arg("--homedir")
@@ -158,7 +137,7 @@ fn live_nk3_full_lifecycle_unlock_apk_gpg_concurrent_and_restart() {
         .expect("gpgconf --list-dirs agent-socket");
     assert!(sock_out.status.success());
     let agent_sock = PathBuf::from(String::from_utf8(sock_out.stdout).unwrap().trim());
-    let uid = unsafe { libc::geteuid() };
+    let uid = current_uid();
 
     let cfg_str = format!(
         "[daemon]\n\
@@ -203,12 +182,7 @@ aliases = {}\n",
     assert!(wrong_res.unwrap_err().contains("serial mismatch"));
 
     let state = Arc::new(ServerState::from_config(cfg.clone()));
-    let listener = bind_socket_safely(&sock).unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sh = Arc::clone(&shutdown);
-    let srv_h = thread::spawn(move || {
-        let _ = serve_on_listener(listener, state, sh, false);
-    });
+    let (shutdown, srv_h) = spawn_server(state);
 
     // 1. Status before unlock: card present, serial matches, aut/sig unknown
     let st = client::status(&sock, Duration::from_secs(10)).unwrap();
@@ -222,7 +196,7 @@ aliases = {}\n",
     assert_eq!(st.get("sig_state").map(String::as_str), Some("unknown"));
 
     // 2. Both AUT and SIG fail with card_locked before unlock
-    let payload = make_adb_payload(&apk_key_id, 0x2a);
+    let payload = make_adb_payload(ADB_SCHEMA_INDEX, &apk_key_id, 0x2a);
     let err_aut = client::sign_apk(
         &sock,
         "sha512",
@@ -356,7 +330,7 @@ aliases = {}\n",
         let s = sock.clone();
         let a = alias.clone();
         let vk_c = vk;
-        let p = make_adb_payload(&apk_key_id, i + 1);
+        let p = make_adb_payload(ADB_SCHEMA_INDEX, &apk_key_id, i + 1);
         handles.push(thread::spawn(move || {
             if i % 2 == 0 {
                 let sig = client::sign_apk(

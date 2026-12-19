@@ -1,12 +1,12 @@
 use crate::backend::{
-    build_apk_backend, ApkBackend, BackendError, CardInfo, CardInspector, GpgAgentCardInspector,
-    GpgBackend, GpgCliBackend, SignOutput,
+    ApkBackend, BackendError, CardInfo, CardInspector, GpgAgentCardInspector, GpgBackend,
+    GpgCliBackend, SignOutput, build_apk_backend,
 };
 use crate::config::DaemonConfig;
-use crate::crypto::{hex_encode, validate_apk_payload, ADB_SIGN_V0_INPUT_LEN};
+use crate::crypto::{ADB_SIGN_V0_INPUT_LEN, hex_encode, validate_apk_payload};
 use crate::protocol::{
-    read_frame_body_and_eof, read_frame_header, sanitize_error_line, validate_request_headers,
-    write_frame, ErrorCode, Op, ParsedRequest, ProtoError,
+    ErrorCode, Op, ParsedRequest, ProtoError, read_frame_body_and_eof, read_frame_header,
+    sanitize_error_line, validate_request_headers, write_frame,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -32,12 +32,16 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 pub fn install_shutdown_signal_handlers() -> io::Result<()> {
     PROCESS_SHUTDOWN.store(false, Ordering::Release);
     for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: `libc::sigaction` is a C POD struct valid when zero-initialized.
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
         sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
         sa.sa_flags = libc::SA_RESTART;
+        // SAFETY: `sa.sa_mask` is a valid mutable `sigset_t` field inside `sa`.
         unsafe {
             libc::sigemptyset(&mut sa.sa_mask);
         }
+        // SAFETY: `handle_shutdown_signal` is an async-signal-safe `extern "C"` handler
+        // performing only an atomic store, and `sa` is initialized for the duration of the call.
         if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -59,6 +63,7 @@ fn get_peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
         gid: u32::MAX,
     };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` holds an open Unix domain socket fd, and `cred`/`len` match `SO_PEERCRED`'s `libc::ucred` layout.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -189,7 +194,7 @@ fn try_reserve_budget(
                 return Some(MemoryGuard {
                     counter: Arc::clone(counter),
                     bytes: amount,
-                })
+                });
             }
             Err(actual) => cur = actual,
         }
@@ -206,7 +211,7 @@ fn try_acquire_conn(counter: &Arc<AtomicUsize>, max: usize) -> Option<Connection
             Ok(_) => {
                 return Some(ConnectionGuard {
                     counter: Arc::clone(counter),
-                })
+                });
             }
             Err(actual) => cur = actual,
         }
@@ -426,6 +431,7 @@ fn ensure_owned_socket(path: &Path) -> io::Result<bool> {
             ),
         ));
     }
+    // SAFETY: `geteuid` has no preconditions and never fails.
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
         return Err(io::Error::new(
@@ -447,6 +453,7 @@ fn remove_socket_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
+    // SAFETY: `geteuid` has no preconditions and never fails.
     let euid = unsafe { libc::geteuid() };
     if meta.file_type().is_socket()
         && meta.uid() == euid

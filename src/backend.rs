@@ -1,4 +1,4 @@
-use crate::assuan::{classify_gpg_error_text, AssuanClient, AssuanError, SerialCheckError};
+use crate::assuan::{AssuanClient, AssuanError, SerialCheckError, classify_gpg_error_text};
 use crate::config::{ApkKeyBackendConfig, ApkKeyConfig, DaemonConfig};
 use crate::crypto::{
     encode_minimal_der_ecdsa, parse_gcrypt_ecdsa_sexp, sha512_truncated_32,
@@ -80,7 +80,7 @@ impl CardInspector for GpgAgentCardInspector {
                     agent_pid: None,
                     pw1_retries: None,
                     pw3_retries: None,
-                }
+                };
             }
         };
         let agent_pid = client.agent_pid().ok();
@@ -94,7 +94,7 @@ impl CardInspector for GpgAgentCardInspector {
                     agent_pid,
                     pw1_retries: None,
                     pw3_retries: None,
-                }
+                };
             }
         };
         let serial_matches = self
@@ -183,7 +183,7 @@ impl ApkBackend for GpgAgentP256Backend {
                         Ok(v) => v,
                         Err(ConnectStageError::Fatal(e)) => return Err(e),
                         Err(ConnectStageError::TransientUnavailable(m)) => {
-                            return Err(BackendError::new(ErrorCode::BackendUnavailable, m))
+                            return Err(BackendError::new(ErrorCode::BackendUnavailable, m));
                         }
                     }
                 } else {
@@ -335,6 +335,8 @@ impl GpgCliBackend {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let pid = child.id() as libc::pid_t;
+            // SAFETY: `child` was spawned in its own process group (`process_group(0)`) and has
+            // not been reaped yet, so `pid` and process group `-pid` belong exclusively to it.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
@@ -481,8 +483,10 @@ fn read_bounded<R: Read>(mut r: R, cap: usize) -> std::io::Result<Vec<u8>> {
 /// Poll whether `pid` has exited WITHOUT reaping the zombie (`WNOWAIT`), so the kernel
 /// guarantees `pid` and its process group cannot be reused until `child.wait()` is called.
 fn child_exited_nowait(pid: libc::pid_t) -> Result<bool, std::io::Error> {
+    // SAFETY: `libc::siginfo_t` is a C POD struct valid when zero-initialized.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
+        // SAFETY: `info` is a valid mutable `libc::siginfo_t` pointer for the duration of `waitid`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -520,6 +524,7 @@ pub fn wait_child_bounded(
             Ok(true) => {
                 // Child is a zombie (un-reaped): pid cannot be recycled yet, so killing `-pid`
                 // safely cleans up any descendants holding inherited pipes open.
+                // SAFETY: `child` is still un-reaped (per `WNOWAIT`), so process group `-pid` is ours.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
@@ -529,6 +534,7 @@ pub fn wait_child_bounded(
             }
             Ok(false) => {
                 if Instant::now() >= deadline {
+                    // SAFETY: `child` is still alive and un-reaped in its own process group `-pid`.
                     unsafe {
                         // Kill entire process group first, plus direct pid as fallback.
                         libc::kill(-pid, libc::SIGTERM);
@@ -559,6 +565,8 @@ pub fn wait_child_bounded(
                             }
                         }
                     }
+                    // SAFETY: `child` has not been reaped yet (still waitable or zombie), so
+                    // signaling `-pid` and `pid` targets only our spawned process group.
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                         libc::kill(pid, libc::SIGKILL);
@@ -583,6 +591,7 @@ pub fn wait_child_bounded(
                 ));
             }
             Err(e) => {
+                // SAFETY: `waitid` failed with a non-`ECHILD` error while `child` is un-reaped.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);

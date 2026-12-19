@@ -20,7 +20,9 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
         .map_err(|e| format!("failed to open /dev/tty for PIN prompt: {e}"))?;
     let fd = tty.as_raw_fd();
 
+    // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
     let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `orig` is a valid mutable `termios`.
     if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
         return Err(format!(
             "tcgetattr(/dev/tty) failed: {}",
@@ -30,6 +32,7 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
 
     let mut noecho = orig;
     noecho.c_lflag &= !libc::ECHO;
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `noecho` is an initialized `termios`.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
         return Err(format!(
             "tcsetattr(/dev/tty) failed: {}",
@@ -43,6 +46,7 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
     }
     impl Drop for TermiosGuard {
         fn drop(&mut self) {
+            // SAFETY: `self.fd` outlives `TermiosGuard` (declared after `tty`) and `self.orig` is valid.
             unsafe {
                 libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
             }
@@ -91,10 +95,12 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
 
 /// Read PIN from an open file descriptor (for automated non-TTY tests; never argv/env/disk).
 pub fn read_pin_from_fd(fd: RawFd) -> Result<Zeroizing<String>, String> {
+    // SAFETY: `dup` validates `fd` in the kernel and returns a new owned descriptor or `-1`.
     let dup_fd = unsafe { libc::dup(fd) };
     if dup_fd < 0 {
         return Err(format!("dup({fd}) failed: {}", io::Error::last_os_error()));
     }
+    // SAFETY: `dup_fd` is a freshly duplicated, exclusively owned file descriptor.
     let mut file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
     // Read into a fixed-size stack buffer wrapped in Zeroizing to avoid heap reallocations.
     let mut raw = Zeroizing::new([0u8; MAX_PIN_LEN + 3]);
@@ -178,34 +184,19 @@ fn unlock_sig_via_gpg(
     pin: &Zeroizing<String>,
     deadline: Instant,
 ) -> Result<(), String> {
-    let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(format!("pipe2() failed: {}", io::Error::last_os_error()));
-    }
-    let read_fd = fds[0];
-    let write_fd = fds[1];
+    let (pipe_reader, mut pipe_writer) = io::pipe().map_err(|e| format!("pipe() failed: {e}"))?;
 
-    // Write PIN + newline into kernel pipe buffer (<= 64 bytes, non-blocking) and close write end.
+    // Write PIN + newline into kernel pipe buffer (<= 129 bytes, fits atomically in PIPE_BUF)
+    // and immediately close the write end so gpg sees EOF after reading the passphrase line.
     let mut pin_line = Zeroizing::new(Vec::with_capacity(pin.len() + 1));
     pin_line.extend_from_slice(pin.as_bytes());
     pin_line.push(b'\n');
-    let written = unsafe {
-        libc::write(
-            write_fd,
-            pin_line.as_ptr() as *const libc::c_void,
-            pin_line.len(),
-        )
-    };
-    unsafe {
-        libc::close(write_fd);
-    }
-    if written != pin_line.len() as isize {
-        unsafe {
-            libc::close(read_fd);
-        }
-        return Err("failed to write PIN to pipe".into());
-    }
+    pipe_writer
+        .write_all(&pin_line)
+        .map_err(|e| format!("failed to write PIN to pipe: {e}"))?;
+    drop(pipe_writer);
 
+    let read_fd = pipe_reader.as_raw_fd();
     let pinned_arg = format!("{pinned_subkey_fpr}!");
     let mut cmd = Command::new(&cfg.gpg_bin);
     cmd.arg("--batch")
@@ -229,6 +220,8 @@ fn unlock_sig_via_gpg(
 
     // Isolate gpg in its own process group and keep read_fd open across exec in the child.
     cmd.process_group(0);
+    // SAFETY: `pre_exec` runs between `fork` and `exec` and only invokes async-signal-safe
+    // `fcntl` on `read_fd`, which remains open in the parent until `pipe_reader` is dropped after `spawn`.
     unsafe {
         cmd.pre_exec(move || {
             let flags = libc::fcntl(read_fd, libc::F_GETFD);
@@ -243,9 +236,7 @@ fn unlock_sig_via_gpg(
     }
 
     let spawn_res = cmd.spawn();
-    unsafe {
-        libc::close(read_fd);
-    }
+    drop(pipe_reader);
     let mut child = spawn_res.map_err(|e| format!("failed to spawn gpg for SIG unlock: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
