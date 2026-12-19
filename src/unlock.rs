@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+const MAX_PIN_LEN: usize = 128;
+
 /// Prompt for the Nitrokey PW1 PIN on `/dev/tty` with echo disabled.
 pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
     let tty = OpenOptions::new()
@@ -52,8 +54,9 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
     let _ = write!(writer, "Enter Nitrokey PW1 PIN: ");
     let _ = writer.flush();
 
-    // Read directly byte-by-byte into a Zeroizing buffer (avoids unprotected BufReader buffer).
-    let mut raw = Zeroizing::new(Vec::with_capacity(64));
+    // Read directly byte-by-byte into a fixed-capacity Zeroizing buffer so the PIN
+    // never triggers heap reallocation (avoiding stale copies in freed memory).
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_PIN_LEN));
     let mut reader = &tty;
     let mut byte = [0u8; 1];
     loop {
@@ -64,8 +67,8 @@ pub fn prompt_pin_tty() -> Result<Zeroizing<String>, String> {
                     break;
                 }
                 if byte[0] != b'\r' {
-                    if raw.len() >= 128 {
-                        return Err("PIN exceeds maximum length (128 bytes)".into());
+                    if raw.len() >= MAX_PIN_LEN {
+                        return Err(format!("PIN exceeds maximum length ({MAX_PIN_LEN} bytes)"));
                     }
                     raw.push(byte[0]);
                 }
@@ -93,15 +96,32 @@ pub fn read_pin_from_fd(fd: RawFd) -> Result<Zeroizing<String>, String> {
         return Err(format!("dup({fd}) failed: {}", io::Error::last_os_error()));
     }
     let mut file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
-    let mut buf = Zeroizing::new(String::new());
-    file.read_to_string(&mut buf)
-        .map_err(|e| format!("failed reading PIN from fd {fd}: {e}"))?;
-    while matches!(buf.chars().last(), Some('\n' | '\r')) {
-        buf.pop();
+    // Read into a fixed-size stack buffer wrapped in Zeroizing to avoid heap reallocations.
+    let mut raw = Zeroizing::new([0u8; MAX_PIN_LEN + 3]);
+    let mut len = 0usize;
+    loop {
+        if len >= raw.len() {
+            return Err(format!("PIN exceeds maximum length ({MAX_PIN_LEN} bytes)"));
+        }
+        match file.read(&mut raw[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed reading PIN from fd {fd}: {e}")),
+        }
     }
-    if buf.is_empty() {
+    while len > 0 && matches!(raw[len - 1], b'\n' | b'\r') {
+        len -= 1;
+    }
+    if len == 0 {
         return Err("empty PIN refused".into());
     }
+    if len > MAX_PIN_LEN {
+        return Err(format!("PIN exceeds maximum length ({MAX_PIN_LEN} bytes)"));
+    }
+    let s = std::str::from_utf8(&raw[..len]).map_err(|_| "PIN must be valid UTF-8".to_string())?;
+    let mut buf = Zeroizing::new(String::with_capacity(len));
+    buf.push_str(s);
     Ok(buf)
 }
 

@@ -7,6 +7,8 @@ use p256::ecdsa::{SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -34,6 +36,7 @@ pub struct ApkKeyConfig {
     pub key_id_hex: String,
     pub verifying_key: VerifyingKey,
     pub allowed_schemas: Vec<u32>,
+    pub allowed_uids: Option<Vec<u32>>,
     pub backend: ApkKeyBackendConfig,
 }
 
@@ -42,6 +45,15 @@ pub struct GpgKeyConfig {
     pub name: String,
     pub aliases: Vec<String>,
     pub pinned_subkey_fpr: String,
+    pub allowed_uids: Option<Vec<u32>>,
+}
+
+impl GpgKeyConfig {
+    pub fn is_uid_allowed(&self, uid: u32) -> bool {
+        self.allowed_uids
+            .as_ref()
+            .is_none_or(|uids| uids.contains(&uid))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +86,7 @@ impl DaemonConfig {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| ConfigError(format!("failed to read {}: {e}", path.display())))?;
+        let content = read_checked_file(path, 0o022, "config file")?;
         Self::parse(&content, path.parent())
     }
 
@@ -120,12 +131,24 @@ impl DaemonConfig {
             Some(v) => PathBuf::from(v),
             None => gnupghome.join("S.gpg-agent"),
         };
+        if !gpg_agent_socket.is_absolute() {
+            return Err(ConfigError(format!(
+                "gpg_agent_socket '{}' must be an absolute path",
+                gpg_agent_socket.display()
+            )));
+        }
         let gpg_bin = PathBuf::from(
             daemon
                 .get("gpg_bin")
                 .map(String::as_str)
                 .unwrap_or("/usr/bin/gpg"),
         );
+        if !gpg_bin.is_absolute() {
+            return Err(ConfigError(format!(
+                "gpg_bin '{}' must be an absolute path",
+                gpg_bin.display()
+            )));
+        }
 
         let expected_card_serial = match daemon.get("expected_card_serial") {
             Some(s) if !s.is_empty() => {
@@ -183,6 +206,8 @@ impl DaemonConfig {
                     )));
                 }
 
+                let key_allowed_uids = parse_key_allowed_uids(opts, &allowed_uids, sec_name)?;
+
                 let (key_id, verifying_key, backend) = match backend_str.as_str() {
                     "gpg-agent-p256" => {
                         let keygrip = opts
@@ -195,30 +220,30 @@ impl DaemonConfig {
                                 "[{sec_name}] keygrip must be 40 hex chars"
                             )));
                         }
-                        let pub_pem =
-                            load_pem_option(opts, "pubkey_pem", "pubkey_path", base_dir, sec_name)?;
+                        let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
                         let (id, vk) = apk_key_id_from_pubkey_pem(&pub_pem)
                             .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
                         (id, vk, ApkKeyBackendConfig::GpgAgentP256 { keygrip })
                     }
                     "local-pem-p256" => {
-                        let priv_pem = load_pem_option(
-                            opts,
-                            "private_key_pem",
-                            "private_key_path",
-                            base_dir,
-                            sec_name,
+                        if opts.contains_key("private_key_pem") {
+                            return Err(ConfigError(format!(
+                                "[{sec_name}] inline private_key_pem is not supported; use private_key_path with mode 0600"
+                            )));
+                        }
+                        let priv_path_raw = opts.get("private_key_path").ok_or_else(|| {
+                            ConfigError(format!("[{sec_name}] missing private_key_path"))
+                        })?;
+                        let priv_path = resolve_path(priv_path_raw, base_dir);
+                        let priv_pem = read_checked_file(
+                            &priv_path,
+                            0o077,
+                            &format!("[{sec_name}] private_key_path"),
                         )?;
                         let (sk, vk, id) = parse_p256_private_key_pem(&priv_pem)
                             .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
                         if opts.contains_key("pubkey_pem") || opts.contains_key("pubkey_path") {
-                            let pub_pem = load_pem_option(
-                                opts,
-                                "pubkey_pem",
-                                "pubkey_path",
-                                base_dir,
-                                sec_name,
-                            )?;
+                            let pub_pem = load_pubkey_pem_option(opts, base_dir, sec_name)?;
                             let (pub_id, _) = apk_key_id_from_pubkey_pem(&pub_pem)
                                 .map_err(|e| ConfigError(format!("[{sec_name}] {e}")))?;
                             if pub_id != id {
@@ -261,6 +286,7 @@ impl DaemonConfig {
                     key_id_hex,
                     verifying_key,
                     allowed_schemas,
+                    allowed_uids: key_allowed_uids,
                     backend,
                 });
             } else if let Some(name) = sec_name.strip_prefix("gpg_key ") {
@@ -323,10 +349,12 @@ impl DaemonConfig {
                         }
                     }
                 }
+                let key_allowed_uids = parse_key_allowed_uids(opts, &allowed_uids, sec_name)?;
                 gpg_keys.push(GpgKeyConfig {
                     name: name.to_string(),
                     aliases,
                     pinned_subkey_fpr: fpr,
+                    allowed_uids: key_allowed_uids,
                 });
             } else if sec_name != "daemon" {
                 return Err(ConfigError(format!(
@@ -373,6 +401,10 @@ impl DaemonConfig {
             ));
         }
 
+        if !cfg.gpg_keys.is_empty() {
+            check_file_security(&cfg.gpg_bin, 0o022, "gpg_bin")?;
+        }
+
         Ok(cfg)
     }
 
@@ -384,36 +416,112 @@ impl DaemonConfig {
     }
 }
 
-fn load_pem_option(
+fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn validate_file_security(
+    meta: &fs::Metadata,
+    path: &Path,
+    forbidden_mode_bits: u32,
+    label: &str,
+) -> Result<(), ConfigError> {
+    if !meta.file_type().is_file() {
+        return Err(ConfigError(format!(
+            "{label} {} must be a regular file",
+            path.display()
+        )));
+    }
+    let euid = unsafe { libc::geteuid() };
+    let owner = meta.uid();
+    if owner != 0 && owner != euid {
+        return Err(ConfigError(format!(
+            "{label} {} owned by uid {owner}, expected root or uid {euid}",
+            path.display()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & forbidden_mode_bits) != 0 {
+        return Err(ConfigError(format!(
+            "{label} {} has overly permissive mode {mode:04o}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_file_security(
+    path: &Path,
+    forbidden_mode_bits: u32,
+    label: &str,
+) -> Result<(), ConfigError> {
+    let file = fs::File::open(path)
+        .map_err(|e| ConfigError(format!("failed to open {label} {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ConfigError(format!("failed to fstat {label} {}: {e}", path.display())))?;
+    validate_file_security(&meta, path, forbidden_mode_bits, label)
+}
+
+fn read_checked_file(
+    path: &Path,
+    forbidden_mode_bits: u32,
+    label: &str,
+) -> Result<Zeroizing<String>, ConfigError> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| ConfigError(format!("failed to open {label} {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ConfigError(format!("failed to fstat {label} {}: {e}", path.display())))?;
+    validate_file_security(&meta, path, forbidden_mode_bits, label)?;
+    let mut content = Zeroizing::new(String::new());
+    file.read_to_string(&mut content)
+        .map_err(|e| ConfigError(format!("failed to read {label} {}: {e}", path.display())))?;
+    Ok(content)
+}
+
+fn parse_key_allowed_uids(
     opts: &BTreeMap<String, String>,
-    inline_key: &str,
-    path_key: &str,
+    daemon_allowed: &[u32],
+    sec_name: &str,
+) -> Result<Option<Vec<u32>>, ConfigError> {
+    let Some(raw) = opts.get("allowed_uids") else {
+        return Ok(None);
+    };
+    let uids = parse_uid_list(raw)?;
+    for &uid in &uids {
+        if !daemon_allowed.contains(&uid) {
+            return Err(ConfigError(format!(
+                "[{sec_name}] allowed_uids contains uid {uid} not listed in [daemon] allowed_uids"
+            )));
+        }
+    }
+    Ok(Some(uids))
+}
+
+fn load_pubkey_pem_option(
+    opts: &BTreeMap<String, String>,
     base_dir: Option<&Path>,
     sec_name: &str,
 ) -> Result<Zeroizing<String>, ConfigError> {
-    match (opts.get(inline_key), opts.get(path_key)) {
+    match (opts.get("pubkey_pem"), opts.get("pubkey_path")) {
         (Some(_), Some(_)) => Err(ConfigError(format!(
-            "[{sec_name}] specify only one of {inline_key} or {path_key}"
+            "[{sec_name}] specify only one of pubkey_pem or pubkey_path"
         ))),
         (Some(pem), None) => Ok(Zeroizing::new(pem.clone())),
         (None, Some(p)) => {
-            let path = Path::new(p);
-            let full = if path.is_absolute() {
-                path.to_path_buf()
-            } else if let Some(base) = base_dir {
-                base.join(path)
-            } else {
-                path.to_path_buf()
-            };
-            fs::read_to_string(&full).map(Zeroizing::new).map_err(|e| {
-                ConfigError(format!(
-                    "[{sec_name}] failed to read {}: {e}",
-                    full.display()
-                ))
-            })
+            let full = resolve_path(p, base_dir);
+            read_checked_file(&full, 0o022, &format!("[{sec_name}] pubkey_path"))
         }
         (None, None) => Err(ConfigError(format!(
-            "[{sec_name}] missing {inline_key} or {path_key}"
+            "[{sec_name}] missing pubkey_pem or pubkey_path"
         ))),
     }
 }
@@ -594,5 +702,71 @@ vyzx2BaeqlUrXIuINbEYIIFoTYoZA8QlDAHrenaMuLP5xljdT09wEseYvQ==
             TEST_PUB_PEM.replace('\n', "\n    ")
         );
         assert!(DaemonConfig::parse(&bad, None).is_err());
+    }
+
+    #[test]
+    fn enforces_file_permissions_absolute_paths_and_per_key_uids() {
+        use p256::pkcs8::EncodePrivateKey;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("signer-cfg-perm-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let sk = SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+        let pem = sk.to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
+        let key_path = dir.join("priv.pem");
+        fs::write(&key_path, pem.as_str()).unwrap();
+
+        // World-readable private key must be rejected
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg_world = format!(
+            "[daemon]\nallowed_uids = 1000,1001\n[apk_key k1]\nbackend = local-pem-p256\nprivate_key_path = {}\n",
+            key_path.display()
+        );
+        assert!(DaemonConfig::parse(&cfg_world, None).is_err());
+
+        // Inline private_key_pem must be rejected
+        let cfg_inline = format!(
+            "[daemon]\n[apk_key k1]\nbackend = local-pem-p256\nprivate_key_pem = {}\n",
+            pem.as_str().replace('\n', "\n    ")
+        );
+        assert!(DaemonConfig::parse(&cfg_inline, None).is_err());
+
+        // Mode 0600 private key succeeds and enforces per-key allowed_uids subset rule
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg_bad_uid = format!(
+            "[daemon]\nallowed_uids = 1000\n[apk_key k1]\nbackend = local-pem-p256\nprivate_key_path = {}\nallowed_uids = 1001\n",
+            key_path.display()
+        );
+        assert!(DaemonConfig::parse(&cfg_bad_uid, None).is_err());
+
+        let cfg_ok = format!(
+            "[daemon]\nallowed_uids = 1000,1001\n[apk_key k1]\nbackend = local-pem-p256\nprivate_key_path = {}\nallowed_uids = 1000\n",
+            key_path.display()
+        );
+        let parsed = DaemonConfig::parse(&cfg_ok, None).unwrap();
+        assert_eq!(
+            parsed.apk_keys[0].allowed_uids.as_deref(),
+            Some(&[1000][..])
+        );
+
+        // Relative gpg_bin or gpg_agent_socket rejected
+        let cfg_rel_bin = "[daemon]\ngpg_bin = gpg\n";
+        assert!(DaemonConfig::parse(cfg_rel_bin, None).is_err());
+        let cfg_rel_sock = "[daemon]\ngpg_agent_socket = S.gpg-agent\n";
+        assert!(DaemonConfig::parse(cfg_rel_sock, None).is_err());
+
+        // Group-writable config file rejected by from_file
+        let cfg_path = dir.join("config.ini");
+        fs::write(&cfg_path, &cfg_ok).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(DaemonConfig::from_file(&cfg_path).is_err());
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(DaemonConfig::from_file(&cfg_path).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

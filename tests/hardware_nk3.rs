@@ -56,7 +56,7 @@ impl Drop for ScratchDir {
 }
 
 fn env_gpg_bin() -> PathBuf {
-    PathBuf::from(std::env::var("NK3_GPG_BIN").unwrap_or_else(|_| "gpg".into()))
+    PathBuf::from(std::env::var("NK3_GPG_BIN").unwrap_or_else(|_| "/usr/bin/gpg".into()))
 }
 
 fn env_gpgconf_bin() -> PathBuf {

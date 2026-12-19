@@ -109,6 +109,7 @@ fn local_pem_end_to_end_and_policy_rejection() {
     let pem = sk.to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
     let pem_path = dir.path().join("test.key");
     fs::write(&pem_path, pem.as_str()).unwrap();
+    fs::set_permissions(&pem_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let sock = dir.path().join("signer.sock");
     let cfg_str = format!(
@@ -347,6 +348,7 @@ fn stalled_assuan_times_out_and_recovers_and_never_retries_pin() {
         key_id_hex: key_id_hex.clone(),
         verifying_key: vk,
         allowed_schemas: vec![ADB_SCHEMA_INDEX],
+        allowed_uids: None,
         backend: ApkKeyBackendConfig::GpgAgentP256 {
             keygrip: "6F92C3832F9D8A44C6CEF0451FA5B39F00E443F3".into(),
         },
@@ -647,6 +649,7 @@ fn gpg_pinned_subkey_fingerprint_and_memory_budget_and_uid_auth() {
         name: "test".into(),
         aliases: vec![alias.clone(), subkey_fpr.clone()],
         pinned_subkey_fpr: subkey_fpr.clone(),
+        allowed_uids: None,
     });
     let state = Arc::new(ServerState::from_config(cfg));
     let (shutdown, srv_h) = spawn_server(state);
@@ -782,6 +785,7 @@ fn mixed_concurrent_apk_and_gpg_traffic() {
         name: "sig".into(),
         aliases: vec!["0x1D53D1877742E911".into()],
         pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        allowed_uids: None,
     });
 
     struct FastHwApk(SigningKey);
@@ -808,6 +812,7 @@ fn mixed_concurrent_apk_and_gpg_traffic() {
             key_id,
             key_id_hex: key_id_hex.clone(),
             allowed_schemas: vec![ADB_SCHEMA_INDEX],
+            allowed_uids: None,
             backend: Box::new(FastHwApk(sk)),
         },
     );
@@ -998,6 +1003,7 @@ fn agent_restart_invalidates_slot_state_without_prior_status_query() {
         key_id_hex: key_id_hex.clone(),
         verifying_key: vk,
         allowed_schemas: vec![ADB_SCHEMA_INDEX],
+        allowed_uids: None,
         backend: ApkKeyBackendConfig::GpgAgentP256 {
             keygrip: "6F92C3832F9D8A44C6CEF0451FA5B39F00E443F3".into(),
         },
@@ -1057,4 +1063,190 @@ aliases = 0x1D53D1877742E911
     let mut buf = [0u8; 32];
     let n = rx.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"READY=1\n");
+}
+
+#[test]
+fn cli_timeout_validation_rejects_zero_and_overflow_without_panic() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_openwrt-signer"));
+    for bad in ["0", "301", "18446744073709551615", "abc"] {
+        let out = Command::new(&bin)
+            .args([
+                "status",
+                "--socket",
+                "/nonexistent/signer.sock",
+                "--timeout",
+                bad,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for --timeout {bad}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid timeout"),
+            "expected clean timeout error for {bad}, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "must not panic for --timeout {bad}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn bind_socket_refuses_regular_file_and_symlink_and_shutdown_unlinks_socket() {
+    let dir = TempDir::new("signer-sock-safety");
+    let reg = dir.path().join("regular.txt");
+    fs::write(&reg, b"keep me").unwrap();
+    assert!(bind_socket_safely(&reg).is_err());
+    assert_eq!(fs::read(&reg).unwrap(), b"keep me");
+
+    let link = dir.path().join("symlink.sock");
+    std::os::unix::fs::symlink(&reg, &link).unwrap();
+    assert!(bind_socket_safely(&link).is_err());
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+    // Shutdown cleanly unlinks the owned listening socket.
+    let sock = dir.path().join("clean.sock");
+    let mut cfg = base_config(
+        sock.clone(),
+        dir.path().join("unused"),
+        dir.path().to_path_buf(),
+    );
+    cfg.expected_card_serial = None;
+    let state = Arc::new(ServerState::with_backends(
+        cfg,
+        HashMap::new(),
+        Box::new(DummyGpgBackend),
+        Box::new(DummyCardInspector),
+    ));
+    let (shutdown, handle) = spawn_server(state);
+    assert!(sock.exists());
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    assert!(
+        !sock.exists(),
+        "socket should be unlinked on clean shutdown"
+    );
+}
+
+#[test]
+fn per_key_allowed_uids_and_redacted_backend_errors() {
+    let dir = TempDir::new("signer-per-key-and-redact");
+    let sock = dir.path().join("signer.sock");
+    let uid = current_uid();
+    let other_uid = uid.wrapping_add(1);
+
+    let sk_allowed = SigningKey::from_slice(&[0x21u8; 32]).unwrap();
+    let vk_allowed = *sk_allowed.verifying_key();
+    let kid_allowed = apk_key_id_from_verifying_key(&vk_allowed).unwrap();
+    let kid_allowed_hex = hex_encode(&kid_allowed);
+
+    let sk_denied = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+    let vk_denied = *sk_denied.verifying_key();
+    let kid_denied = apk_key_id_from_verifying_key(&vk_denied).unwrap();
+    let kid_denied_hex = hex_encode(&kid_denied);
+
+    struct SecretErrorApk;
+    impl ApkBackend for SecretErrorApk {
+        fn sign_apk(
+            &self,
+            _payload: &[u8],
+            _deadline: Instant,
+        ) -> Result<SignOutput, BackendError> {
+            Err(BackendError::new(
+                ErrorCode::BackendUnavailable,
+                "secret-serial-DEADBEEF /home/locksmith/.gnupg internal error",
+            ))
+        }
+        fn is_hardware(&self) -> bool {
+            false
+        }
+    }
+
+    let mut cfg = base_config(
+        sock.clone(),
+        dir.path().join("unused"),
+        dir.path().to_path_buf(),
+    );
+    cfg.expected_card_serial = None;
+    cfg.allowed_uids = vec![uid, other_uid];
+    cfg.gpg_keys.push(GpgKeyConfig {
+        name: "restricted-gpg".into(),
+        aliases: vec!["0x1D53D1877742E911".into()],
+        pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        allowed_uids: Some(vec![other_uid]),
+    });
+
+    let mut apk_map = HashMap::new();
+    apk_map.insert(
+        kid_allowed,
+        ApkKeyEntry {
+            key_id: kid_allowed,
+            key_id_hex: kid_allowed_hex.clone(),
+            allowed_schemas: vec![ADB_SCHEMA_INDEX],
+            allowed_uids: Some(vec![uid]),
+            backend: Box::new(SecretErrorApk),
+        },
+    );
+    apk_map.insert(
+        kid_denied,
+        ApkKeyEntry {
+            key_id: kid_denied,
+            key_id_hex: kid_denied_hex.clone(),
+            allowed_schemas: vec![ADB_SCHEMA_INDEX],
+            allowed_uids: Some(vec![other_uid]),
+            backend: Box::new(SecretErrorApk),
+        },
+    );
+
+    let state = Arc::new(ServerState::with_backends(
+        cfg,
+        apk_map,
+        Box::new(DummyGpgBackend),
+        Box::new(DummyCardInspector),
+    ));
+    let (shutdown, handle) = spawn_server(state);
+
+    // Denied per-key APK UID fails closed
+    let p_denied = make_adb_payload(ADB_SCHEMA_INDEX, &kid_denied, 0x01);
+    let err = client::sign_apk(
+        &sock,
+        "sha512",
+        &kid_denied_hex,
+        &p_denied,
+        Duration::from_secs(3),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    // Denied per-key GPG UID fails closed
+    let err = client::sign_gpg(
+        &sock,
+        "0x1D53D1877742E911",
+        None,
+        b"msg",
+        Duration::from_secs(3),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    // Allowed per-key APK UID reaches backend, and backend error detail is NOT leaked to client
+    let p_allowed = make_adb_payload(ADB_SCHEMA_INDEX, &kid_allowed, 0x02);
+    let err = client::sign_apk(
+        &sock,
+        "sha512",
+        &kid_allowed_hex,
+        &p_allowed,
+        Duration::from_secs(3),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "backend_unavailable");
+    assert!(!err.message.contains("DEADBEEF"));
+    assert!(!err.message.contains("/home/locksmith"));
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
 }

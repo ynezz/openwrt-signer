@@ -34,6 +34,20 @@ impl ErrorCode {
             ErrorCode::BackendError => "backend_error",
         }
     }
+
+    /// Fixed client-safe error message that never leaks host paths, card serials, or gpg stderr.
+    pub fn client_message(self) -> &'static str {
+        match self {
+            ErrorCode::CardLocked => "signing hardware is locked",
+            ErrorCode::BackendUnavailable => "signing backend is unavailable",
+            ErrorCode::BackendTimeout => "signing backend timed out",
+            ErrorCode::Overloaded => "signing daemon is overloaded",
+            ErrorCode::UnknownKey => "unknown signing key",
+            ErrorCode::InvalidPayload => "invalid signing payload",
+            ErrorCode::InvalidRequest => "invalid signing request",
+            ErrorCode::BackendError => "signing backend error",
+        }
+    }
 }
 
 #[derive(Debug)]

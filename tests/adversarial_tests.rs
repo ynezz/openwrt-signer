@@ -227,6 +227,7 @@ fn status_only_uid_cannot_invoke_signing_operations() {
             key_id,
             key_id_hex: key_id_hex.clone(),
             allowed_schemas: vec![ADB_SCHEMA_INDEX],
+            allowed_uids: None,
             backend: Box::new(CountingApkBackend {
                 sk,
                 calls: Arc::clone(&apk_calls),
@@ -253,6 +254,7 @@ fn status_only_uid_cannot_invoke_signing_operations() {
             name: "sig".into(),
             aliases: vec!["0x1D53D1877742E911".into()],
             pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            allowed_uids: None,
         }],
     };
     let state = Arc::new(ServerState::with_backends(
@@ -316,6 +318,7 @@ fn raw_socket_malformed_frames_and_policy_bypasses_never_invoke_backends_or_leak
             key_id,
             key_id_hex: key_id_hex.clone(),
             allowed_schemas: vec![ADB_SCHEMA_INDEX],
+            allowed_uids: None,
             backend: Box::new(CountingApkBackend {
                 sk,
                 calls: Arc::clone(&apk_calls),
@@ -342,6 +345,7 @@ fn raw_socket_malformed_frames_and_policy_bypasses_never_invoke_backends_or_leak
             name: "sig".into(),
             aliases: vec!["0x1D53D1877742E911".into()],
             pinned_subkey_fpr: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            allowed_uids: None,
         }],
     };
     let state = Arc::new(ServerState::with_backends(
@@ -624,6 +628,7 @@ fn gpg_hostile_comments_cannot_inject_cli_options_or_files() {
             name: "adv".into(),
             aliases: vec![fpr.clone()],
             pinned_subkey_fpr: fpr.clone(),
+            allowed_uids: None,
         }],
     };
     let state = Arc::new(ServerState::from_config(cfg));

@@ -3,7 +3,7 @@
 use openwrt_signer::client;
 use openwrt_signer::config::DaemonConfig;
 use openwrt_signer::crypto::{apk_key_id_from_pubkey_pem, hex_encode, ADB_SIGN_V0_INPUT_LEN};
-use openwrt_signer::server::{serve, ServerState};
+use openwrt_signer::server::{install_shutdown_signal_handlers, serve, ServerState};
 use openwrt_signer::unlock::{prompt_pin_tty, read_pin_from_fd, run_unlock};
 use std::env;
 use std::fs;
@@ -14,24 +14,115 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-const DEFAULT_SOCKET: &str = "/run/signer/signer.sock";
+// Container clients see the host daemon's `/run/locksmith/signer/signer.sock` bind-mounted
+// read-only at `/run/signer/signer.sock`, so client and daemon defaults intentionally differ.
+const DEFAULT_CLIENT_SOCKET: &str = "/run/signer/signer.sock";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MIN_TIMEOUT_SECS: u64 = 1;
+const MAX_TIMEOUT_SECS: u64 = 300;
 const MAX_CLI_GPG_STDIN_BYTES: usize = 32 * 1024 * 1024;
+
+fn parse_timeout(raw: &str) -> Result<Duration, String> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|n| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(n))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "invalid timeout '{raw}', expected {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS} seconds"
+            )
+        })
+}
 
 fn default_socket_path() -> PathBuf {
     env::var_os("OPENWRT_SIGNER_SOCK")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CLIENT_SOCKET))
 }
 
 fn default_timeout() -> Duration {
     env::var("OPENWRT_SIGNER_TIMEOUT_SECS")
         .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| (1..=300).contains(&n))
-        .map(Duration::from_secs)
+        .and_then(|s| parse_timeout(&s).ok())
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+}
+
+struct ArgCursor<'a> {
+    args: &'a [String],
+    pos: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    fn new(args: &'a [String]) -> Self {
+        Self { args, pos: 0 }
+    }
+
+    fn next_flag(&mut self) -> Option<&'a str> {
+        let s = self.args.get(self.pos)?.as_str();
+        self.pos += 1;
+        Some(s)
+    }
+
+    fn next_value(&mut self, flag: &str) -> Result<&'a str, String> {
+        let s = self
+            .args
+            .get(self.pos)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        self.pos += 1;
+        Ok(s.as_str())
+    }
+}
+
+struct ClientOpts {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+impl ClientOpts {
+    fn from_env() -> Self {
+        Self {
+            socket: default_socket_path(),
+            timeout: default_timeout(),
+        }
+    }
+
+    fn try_parse(&mut self, flag: &str, cur: &mut ArgCursor<'_>) -> Result<bool, String> {
+        match flag {
+            "--socket" | "-s" => {
+                self.socket = PathBuf::from(cur.next_value("--socket")?);
+                Ok(true)
+            }
+            "--timeout" | "-t" => {
+                let raw = cur.next_value("--timeout")?;
+                self.timeout = parse_timeout(raw)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Disable core dumps and ptrace attachment by same-UID processes before handling PINs or keys.
+fn harden_process_memory() -> Result<(), String> {
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if rc != 0 {
+        return Err(format!(
+            "prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        return Err(format!(
+            "setrlimit(RLIMIT_CORE, 0) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 fn print_usage() {
@@ -50,53 +141,58 @@ Usage:
     );
 }
 
-fn run_apk_signer_fastpath(args: &[String]) -> Result<(), String> {
-    if args.len() != 2 {
-        return Err("usage: openwrt-apk-signer <digest> <32-hex-key-id>".into());
-    }
-    let digest = &args[0];
-    let key_id = &args[1];
-    let socket = default_socket_path();
-    let timeout = default_timeout();
-
+fn sign_apk_stdio(
+    socket: &Path,
+    digest: &str,
+    key_id: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
     let mut payload = Vec::with_capacity(ADB_SIGN_V0_INPUT_LEN + 1);
     io::stdin()
         .take((ADB_SIGN_V0_INPUT_LEN + 1) as u64)
         .read_to_end(&mut payload)
         .map_err(|e| format!("failed reading stdin: {e}"))?;
 
-    let sig = client::sign_apk(&socket, digest, key_id, &payload, timeout)
-        .map_err(|e| format!("apk_sign failed: {e}"))?;
+    let sig = client::sign_apk(socket, digest, key_id, &payload, timeout)
+        .map_err(|e| format!("{label} failed: {e}"))?;
     io::stdout()
         .write_all(&sig)
-        .map_err(|e| format!("failed writing signature to stdout: {e}"))?;
+        .map_err(|e| format!("failed writing stdout: {e}"))?;
     io::stdout()
         .flush()
         .map_err(|e| format!("failed flushing stdout: {e}"))?;
     Ok(())
 }
 
+fn run_apk_signer_fastpath(args: &[String]) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err("usage: openwrt-apk-signer <digest> <32-hex-key-id>".into());
+    }
+    let opts = ClientOpts::from_env();
+    sign_apk_stdio(&opts.socket, &args[0], &args[1], opts.timeout, "apk_sign")
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = ArgCursor::new(args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "--config" | "-c" => {
-                i += 1;
-                config_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--config requires a path")?,
-                ));
+                config_path = Some(PathBuf::from(cur.next_value("--config")?));
             }
             other => return Err(format!("unknown argument for serve: {other}")),
         }
-        i += 1;
     }
     let config_path = config_path.ok_or("serve requires --config <path>")?;
+    harden_process_memory()?;
     let cfg = DaemonConfig::from_file(&config_path).map_err(|e| e.to_string())?;
     // Ensure the listening Unix socket is created atomically with mode 0600.
     unsafe {
         libc::umask(0o177);
     }
+    install_shutdown_signal_handlers()
+        .map_err(|e| format!("failed installing signal handlers: {e}"))?;
     let state = Arc::new(ServerState::from_config(cfg));
     let shutdown = Arc::new(AtomicBool::new(false));
     serve(state, shutdown).map_err(|e| format!("serve failed: {e}"))
@@ -105,25 +201,21 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 fn cmd_unlock(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
     let mut pin_fd: Option<i32> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = ArgCursor::new(args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "--config" | "-c" => {
-                i += 1;
-                config_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--config requires a path")?,
-                ));
+                config_path = Some(PathBuf::from(cur.next_value("--config")?));
             }
             "--pin-fd" => {
-                i += 1;
-                let s = args.get(i).ok_or("--pin-fd requires a file descriptor")?;
+                let s = cur.next_value("--pin-fd")?;
                 pin_fd = Some(s.parse::<i32>().map_err(|_| "invalid --pin-fd")?);
             }
             other => return Err(format!("unknown argument for unlock: {other}")),
         }
-        i += 1;
     }
     let config_path = config_path.ok_or("unlock requires --config <path>")?;
+    harden_process_memory()?;
     let cfg = DaemonConfig::from_file(&config_path).map_err(|e| e.to_string())?;
     let pin = match pin_fd {
         Some(fd) => read_pin_from_fd(fd)?,
@@ -133,25 +225,15 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
-    let mut socket = default_socket_path();
-    let mut timeout = default_timeout();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" | "-s" => {
-                i += 1;
-                socket = PathBuf::from(args.get(i).ok_or("--socket requires a path")?);
-            }
-            "--timeout" | "-t" => {
-                i += 1;
-                let s = args.get(i).ok_or("--timeout requires seconds")?;
-                timeout = Duration::from_secs(s.parse::<u64>().map_err(|_| "invalid --timeout")?);
-            }
-            other => return Err(format!("unknown argument for status: {other}")),
+    let mut opts = ClientOpts::from_env();
+    let mut cur = ArgCursor::new(args);
+    while let Some(flag) = cur.next_flag() {
+        if !opts.try_parse(flag, &mut cur)? {
+            return Err(format!("unknown argument for status: {flag}"));
         }
-        i += 1;
     }
-    let hdrs = client::status(&socket, timeout).map_err(|e| format!("status failed: {e}"))?;
+    let hdrs =
+        client::status(&opts.socket, opts.timeout).map_err(|e| format!("status failed: {e}"))?;
     for (k, v) in hdrs {
         if k == "v" || k == "ok" {
             continue;
@@ -162,82 +244,39 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_sign_apk(args: &[String]) -> Result<(), String> {
-    let mut socket = default_socket_path();
-    let mut timeout = default_timeout();
+    let mut opts = ClientOpts::from_env();
     let mut digest: Option<String> = None;
     let mut key_id: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" | "-s" => {
-                i += 1;
-                socket = PathBuf::from(args.get(i).ok_or("--socket requires a path")?);
-            }
-            "--timeout" | "-t" => {
-                i += 1;
-                let s = args.get(i).ok_or("--timeout requires seconds")?;
-                timeout = Duration::from_secs(s.parse::<u64>().map_err(|_| "invalid --timeout")?);
-            }
-            "--digest" => {
-                i += 1;
-                digest = Some(args.get(i).ok_or("--digest requires a value")?.clone());
-            }
-            "--key-id" => {
-                i += 1;
-                key_id = Some(args.get(i).ok_or("--key-id requires a value")?.clone());
-            }
+    let mut cur = ArgCursor::new(args);
+    while let Some(flag) = cur.next_flag() {
+        if opts.try_parse(flag, &mut cur)? {
+            continue;
+        }
+        match flag {
+            "--digest" => digest = Some(cur.next_value("--digest")?.to_string()),
+            "--key-id" => key_id = Some(cur.next_value("--key-id")?.to_string()),
             other => return Err(format!("unknown argument for sign-apk: {other}")),
         }
-        i += 1;
     }
     let digest = digest.ok_or("sign-apk requires --digest <alg>")?;
     let key_id = key_id.ok_or("sign-apk requires --key-id <hex>")?;
-
-    let mut payload = Vec::with_capacity(ADB_SIGN_V0_INPUT_LEN + 1);
-    io::stdin()
-        .take((ADB_SIGN_V0_INPUT_LEN + 1) as u64)
-        .read_to_end(&mut payload)
-        .map_err(|e| format!("failed reading stdin: {e}"))?;
-
-    let sig = client::sign_apk(&socket, &digest, &key_id, &payload, timeout)
-        .map_err(|e| format!("sign-apk failed: {e}"))?;
-    io::stdout()
-        .write_all(&sig)
-        .map_err(|e| format!("failed writing stdout: {e}"))?;
-    io::stdout()
-        .flush()
-        .map_err(|e| format!("failed flushing stdout: {e}"))?;
-    Ok(())
+    sign_apk_stdio(&opts.socket, &digest, &key_id, opts.timeout, "sign-apk")
 }
 
 fn cmd_sign_gpg(args: &[String]) -> Result<(), String> {
-    let mut socket = default_socket_path();
-    let mut timeout = default_timeout();
+    let mut opts = ClientOpts::from_env();
     let mut key_id: Option<String> = None;
     let mut comment: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" | "-s" => {
-                i += 1;
-                socket = PathBuf::from(args.get(i).ok_or("--socket requires a path")?);
-            }
-            "--timeout" | "-t" => {
-                i += 1;
-                let s = args.get(i).ok_or("--timeout requires seconds")?;
-                timeout = Duration::from_secs(s.parse::<u64>().map_err(|_| "invalid --timeout")?);
-            }
-            "--key-id" => {
-                i += 1;
-                key_id = Some(args.get(i).ok_or("--key-id requires a value")?.clone());
-            }
-            "--comment" => {
-                i += 1;
-                comment = Some(args.get(i).ok_or("--comment requires a value")?.clone());
-            }
+    let mut cur = ArgCursor::new(args);
+    while let Some(flag) = cur.next_flag() {
+        if opts.try_parse(flag, &mut cur)? {
+            continue;
+        }
+        match flag {
+            "--key-id" => key_id = Some(cur.next_value("--key-id")?.to_string()),
+            "--comment" => comment = Some(cur.next_value("--comment")?.to_string()),
             other => return Err(format!("unknown argument for sign-gpg: {other}")),
         }
-        i += 1;
     }
     let key_id = key_id.ok_or("sign-gpg requires --key-id <id>")?;
 
@@ -252,8 +291,14 @@ fn cmd_sign_gpg(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let armored = client::sign_gpg(&socket, &key_id, comment.as_deref(), &payload, timeout)
-        .map_err(|e| format!("sign-gpg failed: {e}"))?;
+    let armored = client::sign_gpg(
+        &opts.socket,
+        &key_id,
+        comment.as_deref(),
+        &payload,
+        opts.timeout,
+    )
+    .map_err(|e| format!("sign-gpg failed: {e}"))?;
     io::stdout()
         .write_all(&armored)
         .map_err(|e| format!("failed writing stdout: {e}"))?;

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::Shutdown;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::Path;
@@ -21,6 +21,29 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static PROCESS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    PROCESS_SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Install `SIGTERM` and `SIGINT` handlers that request graceful daemon shutdown.
+pub fn install_shutdown_signal_handlers() -> io::Result<()> {
+    PROCESS_SHUTDOWN.store(false, Ordering::Release);
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+        }
+        if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PeerCred {
@@ -256,7 +279,16 @@ pub struct ApkKeyEntry {
     pub key_id: [u8; 16],
     pub key_id_hex: String,
     pub allowed_schemas: Vec<u32>,
+    pub allowed_uids: Option<Vec<u32>>,
     pub backend: Box<dyn ApkBackend>,
+}
+
+impl ApkKeyEntry {
+    pub fn is_uid_allowed(&self, uid: u32) -> bool {
+        self.allowed_uids
+            .as_ref()
+            .is_none_or(|uids| uids.contains(&uid))
+    }
 }
 
 pub struct ServerState {
@@ -281,6 +313,7 @@ impl ServerState {
                     key_id: key.key_id,
                     key_id_hex: key.key_id_hex.clone(),
                     allowed_schemas: key.allowed_schemas.clone(),
+                    allowed_uids: key.allowed_uids.clone(),
                     backend,
                 },
             );
@@ -375,11 +408,59 @@ impl ServerState {
     }
 }
 
+/// Verify that an existing path is a Unix socket owned by our effective UID (without following symlinks).
+fn ensure_owned_socket(path: &Path) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove non-socket path {} (file type is not a Unix socket)",
+                path.display()
+            ),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to remove socket {} owned by uid {}, expected uid {euid}",
+                path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+fn remove_socket_if_same_inode(path: &Path, expected_id: Option<(u64, u64)>) {
+    let Some((exp_dev, exp_ino)) = expected_id else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let euid = unsafe { libc::geteuid() };
+    if meta.file_type().is_socket()
+        && meta.uid() == euid
+        && meta.dev() == exp_dev
+        && meta.ino() == exp_ino
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Bind Unix socket safely: check for live vs stale existing socket, bind, and enforce `0600`
 /// permissions (callers running single-threaded daemons like `serve` also set `umask(0o177)`
-/// prior to calling this so there is zero non-0600 creation window).
+/// prior to calling this so there is zero non-0600 creation window; production systemd units
+/// then grant container UID access via `ExecStartPost=setfacl`, backed by `SO_PEERCRED`).
 pub fn bind_socket_safely(path: &Path) -> io::Result<UnixListener> {
-    if path.exists() {
+    if ensure_owned_socket(path)? {
         match UnixStream::connect(path) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -437,12 +518,31 @@ pub fn serve(state: Arc<ServerState>, shutdown: Arc<AtomicBool>) -> io::Result<(
     serve_on_listener(listener, state, shutdown, true)
 }
 
+fn is_transient_accept_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+                | libc::ENOBUFS
+                | libc::EPROTO
+        )
+    )
+}
+
 pub fn serve_on_listener(
     listener: UnixListener,
     state: Arc<ServerState>,
     shutdown: Arc<AtomicBool>,
     notify_systemd: bool,
 ) -> io::Result<()> {
+    let socket_id = std::fs::symlink_metadata(&state.config.socket_path)
+        .ok()
+        .filter(|m| m.file_type().is_socket())
+        .map(|m| (m.dev(), m.ino()));
     listener.set_nonblocking(true)?;
     if notify_systemd {
         sd_notify_ready();
@@ -456,7 +556,7 @@ pub fn serve_on_listener(
         state.config.max_total_payload_bytes
     );
 
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Relaxed) && !PROCESS_SHUTDOWN.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
@@ -485,8 +585,23 @@ pub fn serve_on_listener(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_accept_error(&e) => {
+                eprintln!("openwrt-signer: transient accept error (continuing): {e}");
+                thread::sleep(Duration::from_millis(100));
+            }
             Err(e) => return Err(e),
         }
+    }
+
+    // Unlink our exact bound socket inode BEFORE dropping the listener (preventing any race
+    // with a replacement daemon binding the same path), then close the listener and wait for
+    // active workers to finish within their full request deadline (+ subprocess reap grace).
+    remove_socket_if_same_inode(&state.config.socket_path, socket_id);
+    drop(listener);
+    let drain_deadline =
+        Instant::now() + Duration::from_secs(state.config.request_timeout_secs.saturating_add(2));
+    while state.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -734,6 +849,24 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
                 );
                 return;
             };
+            if !entry.is_uid_allowed(peer.uid) {
+                let _ = send_error(
+                    &mut stream,
+                    ErrorCode::InvalidRequest,
+                    &format!("peer uid {} is not authorized for requested key", peer.uid),
+                    deadline,
+                );
+                audit_log(
+                    peer,
+                    &op,
+                    key_id_str,
+                    &payload_sha256,
+                    started,
+                    "denied",
+                    ErrorCode::InvalidRequest.as_str(),
+                );
+                return;
+            }
             if let Err(e) = validate_apk_payload(&body, &entry.key_id, &entry.allowed_schemas) {
                 let _ = send_error(
                     &mut stream,
@@ -785,7 +918,14 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
                     audit_log(peer, &op, key_id_str, &payload_sha256, started, "ok", "ok");
                 }
                 Err(e) => {
-                    let _ = send_error(&mut stream, e.code, &e.message, deadline);
+                    eprintln!(
+                        "openwrt-signer: backend error op={} key_id={} code={} detail={}",
+                        op,
+                        key_id_str,
+                        e.code.as_str(),
+                        e.message
+                    );
+                    let _ = send_error(&mut stream, e.code, e.code.client_message(), deadline);
                     audit_log(
                         peer,
                         &op,
@@ -836,6 +976,24 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
                 );
                 return;
             };
+            if !gpg_key.is_uid_allowed(peer.uid) {
+                let _ = send_error(
+                    &mut stream,
+                    ErrorCode::InvalidRequest,
+                    &format!("peer uid {} is not authorized for requested key", peer.uid),
+                    deadline,
+                );
+                audit_log(
+                    peer,
+                    &op,
+                    &gpg_key.pinned_subkey_fpr,
+                    &payload_sha256,
+                    started,
+                    "denied",
+                    ErrorCode::InvalidRequest.as_str(),
+                );
+                return;
+            }
 
             let queue_deadline =
                 deadline.min(Instant::now() + Duration::from_secs(state.config.queue_timeout_secs));
@@ -876,7 +1034,14 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
                     );
                 }
                 Err(e) => {
-                    let _ = send_error(&mut stream, e.code, &e.message, deadline);
+                    eprintln!(
+                        "openwrt-signer: backend error op={} key_id={} code={} detail={}",
+                        op,
+                        gpg_key.pinned_subkey_fpr,
+                        e.code.as_str(),
+                        e.message
+                    );
+                    let _ = send_error(&mut stream, e.code, e.code.client_message(), deadline);
                     audit_log(
                         peer,
                         &op,
