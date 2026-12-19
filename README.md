@@ -54,6 +54,9 @@ pinned_subkey_fpr = E2D317B7649F3433A7AEB3E16F7EF4547F3C46E9
 aliases = 0x1D53D1877742E911,E2D317B7649F3433A7AEB3E16F7EF4547F3C46E9
 ```
 
+GPG `aliases` (and wire `gpg_detach_sign` `key_id` values) must be 1–128
+characters from `[0-9A-Za-z_.!-]`.
+
 ## Building and Testing
 
 ```bash

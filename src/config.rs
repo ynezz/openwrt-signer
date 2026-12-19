@@ -2,11 +2,13 @@ use crate::crypto::{
     apk_key_id_from_pubkey_pem, decode_apk_key_id, hex_encode, parse_p256_private_key_pem,
     parse_schema, ADB_SCHEMA_INDEX,
 };
+use crate::protocol::is_valid_gpg_key_id;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 #[derive(Debug)]
 pub struct ConfigError(pub String);
@@ -294,6 +296,11 @@ impl DaemonConfig {
                 // Reject duplicate/ambiguous aliases or fingerprints across [gpg_key ...] sections.
                 let mut seen_local = std::collections::HashSet::new();
                 for alias in &aliases {
+                    if !is_valid_gpg_key_id(alias) {
+                        return Err(ConfigError(format!(
+                            "[{sec_name}] invalid GPG alias '{alias}'"
+                        )));
+                    }
                     let norm = alias
                         .strip_suffix('!')
                         .unwrap_or(alias)
@@ -383,12 +390,12 @@ fn load_pem_option(
     path_key: &str,
     base_dir: Option<&Path>,
     sec_name: &str,
-) -> Result<String, ConfigError> {
+) -> Result<Zeroizing<String>, ConfigError> {
     match (opts.get(inline_key), opts.get(path_key)) {
         (Some(_), Some(_)) => Err(ConfigError(format!(
             "[{sec_name}] specify only one of {inline_key} or {path_key}"
         ))),
-        (Some(pem), None) => Ok(pem.clone()),
+        (Some(pem), None) => Ok(Zeroizing::new(pem.clone())),
         (None, Some(p)) => {
             let path = Path::new(p);
             let full = if path.is_absolute() {
@@ -398,7 +405,7 @@ fn load_pem_option(
             } else {
                 path.to_path_buf()
             };
-            fs::read_to_string(&full).map_err(|e| {
+            fs::read_to_string(&full).map(Zeroizing::new).map_err(|e| {
                 ConfigError(format!(
                     "[{sec_name}] failed to read {}: {e}",
                     full.display()
@@ -499,7 +506,12 @@ fn parse_ini(content: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>
             let key = cur_key
                 .as_ref()
                 .ok_or_else(|| ConfigError(format!("line {lineno}: continuation without key")))?;
-            let val = sections.get_mut(sec).unwrap().get_mut(key).unwrap();
+            let val = sections
+                .get_mut(sec)
+                .and_then(|m| m.get_mut(key))
+                .ok_or_else(|| {
+                    ConfigError(format!("line {lineno}: internal parser state error"))
+                })?;
             val.push('\n');
             val.push_str(trimmed);
             continue;
@@ -530,7 +542,9 @@ fn parse_ini(content: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>
         if k.is_empty() {
             return Err(ConfigError(format!("line {lineno}: empty key")));
         }
-        let map = sections.get_mut(sec).unwrap();
+        let map = sections
+            .get_mut(sec)
+            .ok_or_else(|| ConfigError(format!("line {lineno}: internal parser state error")))?;
         if map.insert(k.clone(), v).is_some() {
             return Err(ConfigError(format!(
                 "line {lineno}: duplicate key '{k}' in '[{sec}]'"

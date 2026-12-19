@@ -48,6 +48,12 @@ fn get_peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    if len != std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected SO_PEERCRED payload length",
+        ));
+    }
     Ok(PeerCred {
         uid: cred.uid,
         gid: cred.gid,
@@ -468,10 +474,12 @@ pub fn serve_on_listener(
                     continue;
                 };
                 let st = Arc::clone(&state);
-                thread::spawn(move || {
+                if let Err(e) = thread::Builder::new().spawn(move || {
                     let _guard = conn_guard;
                     handle_connection(st, stream);
-                });
+                }) {
+                    eprintln!("openwrt-signer: failed to spawn connection worker: {e}");
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -521,6 +529,28 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
             return;
         }
     };
+
+    // Fail closed immediately on completely unauthorized UIDs BEFORE reading any untrusted bytes.
+    if !state.config.allowed_uids.contains(&peer.uid)
+        && !state.config.status_uids.contains(&peer.uid)
+    {
+        let _ = send_error(
+            &mut stream,
+            ErrorCode::InvalidRequest,
+            &format!("peer uid {} is not authorized", peer.uid),
+            deadline,
+        );
+        audit_log(
+            peer,
+            "unauthorized",
+            "-",
+            "-",
+            started,
+            "denied",
+            ErrorCode::InvalidRequest.as_str(),
+        );
+        return;
+    }
 
     let (headers, body_len) = match read_frame_header(&mut stream, deadline) {
         Ok(v) => v,
@@ -647,7 +677,24 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
 
     match op.as_str() {
         "apk_sign" => {
-            let key_id_str = headers.get("key_id").unwrap();
+            let Some(key_id_str) = headers.get("key_id") else {
+                let _ = send_error(
+                    &mut stream,
+                    ErrorCode::InvalidRequest,
+                    "apk_sign missing key_id",
+                    deadline,
+                );
+                audit_log(
+                    peer,
+                    &op,
+                    "-",
+                    &payload_sha256,
+                    started,
+                    "err",
+                    ErrorCode::InvalidRequest.as_str(),
+                );
+                return;
+            };
             let key_id = match decode_apk_key_id(key_id_str) {
                 Ok(id) => id,
                 Err(e) => {
@@ -752,7 +799,24 @@ fn handle_connection(state: Arc<ServerState>, mut stream: UnixStream) {
             }
         }
         "gpg_detach_sign" => {
-            let key_id_str = headers.get("key_id").unwrap();
+            let Some(key_id_str) = headers.get("key_id") else {
+                let _ = send_error(
+                    &mut stream,
+                    ErrorCode::InvalidRequest,
+                    "gpg_detach_sign missing key_id",
+                    deadline,
+                );
+                audit_log(
+                    peer,
+                    &op,
+                    "-",
+                    &payload_sha256,
+                    started,
+                    "err",
+                    ErrorCode::InvalidRequest.as_str(),
+                );
+                return;
+            };
             let comment = headers.get("comment").map(String::as_str);
             let Some(gpg_key) = state.config.resolve_gpg_key(key_id_str) else {
                 let _ = send_error(

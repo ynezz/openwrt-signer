@@ -174,8 +174,8 @@ fn unlock_sig_via_gpg(
     deadline: Instant,
 ) -> Result<(), String> {
     let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2() failed: {}", io::Error::last_os_error()));
     }
     let read_fd = fds[0];
     let write_fd = fds[1];
@@ -222,12 +222,16 @@ fn unlock_sig_via_gpg(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    // Ensure read_fd stays open across exec in the child.
+    // Isolate gpg in its own process group and keep read_fd open across exec in the child.
+    cmd.process_group(0);
     unsafe {
         cmd.pre_exec(move || {
             let flags = libc::fcntl(read_fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(read_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(read_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         });

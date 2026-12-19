@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const MAX_ASSUAN_LINE_LEN: usize = 16384;
+const MAX_ASSUAN_STATUS_LINES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssuanError {
@@ -314,6 +315,11 @@ impl AssuanClient {
                     ));
                 }
             } else if let Some(rest) = raw.strip_prefix(b"S ") {
+                if statuses.len() >= MAX_ASSUAN_STATUS_LINES {
+                    return Err(AssuanError::Protocol(
+                        "Assuan status line count exceeded limit".into(),
+                    ));
+                }
                 statuses.push(String::from_utf8_lossy(rest).into_owned());
             } else if raw.starts_with(b"#") {
                 continue;
@@ -481,7 +487,7 @@ fn format_assuan_data_line_zeroizing(src: &[u8]) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn parse_chv_status(rest: &str) -> Option<(u32, u32, u32)> {
+pub fn parse_chv_status(rest: &str) -> Option<(u32, u32, u32)> {
     // Real scdaemon emits `+1+127+127+127+3+0+3` (no spaces); also tolerate whitespace-separated.
     // Strictly reject any non-numeric positional token so fields can never shift.
     let nums: Vec<u32> = rest

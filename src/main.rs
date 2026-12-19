@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use openwrt_signer::client;
 use openwrt_signer::config::DaemonConfig;
 use openwrt_signer::crypto::{apk_key_id_from_pubkey_pem, hex_encode, ADB_SIGN_V0_INPUT_LEN};

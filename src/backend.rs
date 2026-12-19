@@ -146,6 +146,12 @@ impl GpgAgentP256Backend {
         &self,
         deadline: Instant,
     ) -> Result<(AssuanClient, Option<String>, String), ConnectStageError> {
+        if self.expected_serial.is_empty() {
+            return Err(ConnectStageError::Fatal(BackendError::new(
+                ErrorCode::BackendUnavailable,
+                "expected_card_serial is not configured",
+            )));
+        }
         let mut client =
             AssuanClient::connect(&self.socket_path, deadline).map_err(|e| match e {
                 AssuanError::Unavailable(m) => ConnectStageError::TransientUnavailable(m),
@@ -329,12 +335,7 @@ impl GpgBackend for GpgCliBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Put gpg in its own process group so timeout kills gpg and any child holding pipes.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| {
             BackendError::new(
@@ -343,13 +344,24 @@ impl GpgBackend for GpgCliBackend {
             )
         })?;
 
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let pid = child.id() as libc::pid_t;
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let pid = child.id() as libc::pid_t;
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(BackendError::new(
+                ErrorCode::BackendError,
+                "failed to capture gpg stdio pipes",
+            ));
+        };
 
         // Use scoped threads to borrow `payload` with zero extra copy and guarantee all pipe I/O
-        // completes before leaving scope.
+        // completes before leaving scope. `wait_child_bounded` kills any process-group descendants
+        // before reaping `child`, so pipe readers/writers always terminate cleanly with no PID race.
         let (wait_res, write_res, stdout_res, stderr_res) = thread::scope(|s| {
             let writer_h = s.spawn(move || -> std::io::Result<()> {
                 let r = stdin.write_all(payload).and_then(|()| stdin.flush());
@@ -360,12 +372,6 @@ impl GpgBackend for GpgCliBackend {
             let stderr_h = s.spawn(move || read_bounded(stderr, 16 * 1024));
 
             let wr = wait_child_bounded(&mut child, deadline);
-
-            // Clean up any process-group descendants that may still hold inherited pipes open
-            // even after the direct child exited, so pipe reader/writer joins stay bounded!
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
 
             let w_io = writer_h
                 .join()
@@ -474,71 +480,119 @@ fn read_bounded<R: Read>(mut r: R, cap: usize) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// Wait for `child` until `deadline`; on timeout send SIGTERM, wait up to 500ms, then SIGKILL,
-/// and unconditionally reap via `wait()` so no zombie subprocess ever remains.
+/// Poll whether `pid` has exited WITHOUT reaping the zombie (`WNOWAIT`), so the kernel
+/// guarantees `pid` and its process group cannot be reused until `child.wait()` is called.
+fn child_exited_nowait(pid: libc::pid_t) -> Result<bool, std::io::Error> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Wait for `child` until `deadline`; on normal exit kill any process-group descendants BEFORE
+/// reaping `child` (preventing PID-reuse races); on timeout send SIGTERM, wait up to 500ms, then
+/// SIGKILL the process group and child before reaping via `wait()`.
+///
+/// Caller contract: `child` must have been spawned in its own process group (`process_group(0)`)
+/// and this function must exclusively own reaping `child` (never pass an already-reaped child).
+/// If `waitid` ever returns `ECHILD`, the PID is no longer guaranteed to belong to our child so
+/// this function returns immediately without sending any signal.
 pub fn wait_child_bounded(
     child: &mut std::process::Child,
     deadline: Instant,
 ) -> Result<std::process::ExitStatus, BackendError> {
+    let pid = child.id() as libc::pid_t;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
+        match child_exited_nowait(pid) {
+            Ok(true) => {
+                // Child is a zombie (un-reaped): pid cannot be recycled yet, so killing `-pid`
+                // safely cleans up any descendants holding inherited pipes open.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                return child.wait().map_err(|e| {
+                    BackendError::new(ErrorCode::BackendError, format!("wait failed: {e}"))
+                });
+            }
+            Ok(false) => {
                 if Instant::now() >= deadline {
-                    let pid = child.id() as libc::pid_t;
                     unsafe {
                         // Kill entire process group first, plus direct pid as fallback.
                         libc::kill(-pid, libc::SIGTERM);
                         libc::kill(pid, libc::SIGTERM);
                     }
                     let grace_end = Instant::now() + Duration::from_millis(500);
+                    let mut killed = false;
                     loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => {
-                                unsafe {
-                                    libc::kill(-pid, libc::SIGKILL);
-                                }
-                                return Err(BackendError::new(
-                                    ErrorCode::BackendTimeout,
-                                    "gpg subprocess timed out and was terminated",
-                                ));
-                            }
-                            Ok(None) => {
+                        match child_exited_nowait(pid) {
+                            Ok(true) => break,
+                            Ok(false) => {
                                 if Instant::now() >= grace_end {
-                                    unsafe {
-                                        libc::kill(-pid, libc::SIGKILL);
-                                        libc::kill(pid, libc::SIGKILL);
-                                    }
-                                    let _ = child.wait();
-                                    return Err(BackendError::new(
-                                        ErrorCode::BackendTimeout,
-                                        "gpg subprocess timed out and was killed",
-                                    ));
+                                    killed = true;
+                                    break;
                                 }
                                 thread::sleep(Duration::from_millis(10));
                             }
-                            Err(_) => {
-                                unsafe {
-                                    libc::kill(-pid, libc::SIGKILL);
-                                }
-                                let _ = child.kill();
-                                let _ = child.wait();
+                            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                                // Child is no longer waitable; do NOT signal a potentially recycled PID.
                                 return Err(BackendError::new(
                                     ErrorCode::BackendTimeout,
-                                    "gpg subprocess timed out",
+                                    "gpg subprocess timed out (no longer waitable)",
                                 ));
+                            }
+                            Err(_) => {
+                                killed = true;
+                                break;
                             }
                         }
                     }
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    return Err(BackendError::new(
+                        ErrorCode::BackendTimeout,
+                        if killed {
+                            "gpg subprocess timed out and was killed"
+                        } else {
+                            "gpg subprocess timed out and was terminated"
+                        },
+                    ));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                // Child is no longer waitable; do NOT signal a potentially recycled PID.
+                return Err(BackendError::new(
+                    ErrorCode::BackendError,
+                    format!("waitid failed (child not waitable): {e}"),
+                ));
+            }
             Err(e) => {
-                let _ = child.kill();
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
                 let _ = child.wait();
                 return Err(BackendError::new(
                     ErrorCode::BackendError,
-                    format!("wait failed: {e}"),
+                    format!("waitid failed: {e}"),
                 ));
             }
         }
@@ -550,10 +604,7 @@ pub fn build_apk_backend(cfg: &DaemonConfig, key: &ApkKeyConfig) -> Box<dyn ApkB
         ApkKeyBackendConfig::GpgAgentP256 { keygrip } => Box::new(GpgAgentP256Backend {
             socket_path: cfg.gpg_agent_socket.clone(),
             keygrip: keygrip.clone(),
-            expected_serial: cfg
-                .expected_card_serial
-                .clone()
-                .expect("validated mandatory expected_card_serial"),
+            expected_serial: cfg.expected_card_serial.clone().unwrap_or_default(),
             verifying_key: key.verifying_key,
         }),
         ApkKeyBackendConfig::LocalPemP256 { signing_key } => Box::new(LocalPemP256Backend {

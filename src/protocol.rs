@@ -102,6 +102,13 @@ pub fn is_printable_ascii(s: &str) -> bool {
     s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
+pub fn is_valid_gpg_key_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'!'))
+}
+
 pub fn sanitize_error_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(256));
     for b in s.bytes() {
@@ -130,7 +137,7 @@ pub fn parse_headers(raw: &[u8]) -> Result<BTreeMap<String, String>, ProtoError>
             "header length out of range".into(),
         ));
     }
-    if *raw.last().unwrap() != b'\n' {
+    if raw.last() != Some(&b'\n') {
         return Err(ProtoError::InvalidFrame(
             "header block missing mandatory trailing newline".into(),
         ));
@@ -365,8 +372,7 @@ pub fn validate_request_headers(headers: &BTreeMap<String, String>) -> Result<&s
             let kid = headers.get("key_id").ok_or_else(|| {
                 ProtoError::InvalidFrame("gpg_detach_sign requires key_id".into())
             })?;
-            if kid.is_empty() || kid.len() > 128 || !kid.bytes().all(|b| (0x21..=0x7e).contains(&b))
-            {
+            if !is_valid_gpg_key_id(kid) {
                 return Err(ProtoError::InvalidFrame(
                     "invalid gpg_detach_sign key_id".into(),
                 ));
