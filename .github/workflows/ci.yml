@@ -36,6 +36,18 @@ jobs:
       - name: Run unit and integration tests
         run: cargo test --locked
 
+  security-audit:
+    name: RustSec dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
+
+      - name: Run cargo-audit
+        run: cargo audit
+
   build-static-musl:
     name: Static musl build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
