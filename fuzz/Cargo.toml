@@ -1,0 +1,49 @@
+[package]
+name = "openwrt-signer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.88"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+openwrt-signer = { path = ".." }
+p256 = { version = "0.14", features = ["ecdsa"] }
+
+[[bin]]
+name = "fuzz_protocol"
+path = "fuzz_targets/fuzz_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_der_ecdsa"
+path = "fuzz_targets/fuzz_der_ecdsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gcrypt_sexp"
+path = "fuzz_targets/fuzz_gcrypt_sexp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_assuan"
+path = "fuzz_targets/fuzz_assuan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config"
+path = "fuzz_targets/fuzz_config.rs"
+test = false
+doc = false
+bench = false

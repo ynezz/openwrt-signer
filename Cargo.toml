@@ -1,0 +1,33 @@
+[workspace]
+exclude = ["fuzz"]
+
+[package]
+name = "openwrt-signer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Host-side hardware signing daemon and client for OpenWrt Buildbot (APK + GPG)"
+license = "GPL-2.0-only"
+repository = "https://github.com/ynezz/openwrt-signer"
+homepage = "https://github.com/ynezz/openwrt-signer"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+libc = "0.2"
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+sha2 = "0.11"
+zeroize = "1"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+# Fail closed and keep static musl binaries compact; Nitrokey PIN cache lives in
+# gpg-agent-locksmith.service, so a systemd restart does not re-lock the hardware card.
+panic = "abort"
+overflow-checks = true
