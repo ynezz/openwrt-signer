@@ -1,3 +1,6 @@
+[workspace]
+exclude = ["fuzz"]
+
 [package]
 name = "openwrt-signer"
 version = "0.1.0"
@@ -12,6 +15,9 @@ libc = "0.2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 sha2 = "0.10"
 zeroize = "1"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [profile.release]
 lto = true

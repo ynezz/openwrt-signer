@@ -72,6 +72,16 @@ RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
 
+Coverage-guided fuzzing (requires nightly Rust and `cargo-fuzz`):
+
+```bash
+cargo +nightly fuzz run fuzz_protocol
+cargo +nightly fuzz run fuzz_der_ecdsa
+cargo +nightly fuzz run fuzz_gcrypt_sexp
+cargo +nightly fuzz run fuzz_assuan
+cargo +nightly fuzz run fuzz_config
+```
+
 ## Releases
 
 Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which verifies tests
